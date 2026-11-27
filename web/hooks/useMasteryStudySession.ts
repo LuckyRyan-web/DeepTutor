@@ -329,6 +329,8 @@ export function useMasteryStudySession(
 
   return {
     topic,
+    setTopic,
+    refreshTopic: refreshActivity,
     topicError,
     knowledgeBases,
     sessionError,

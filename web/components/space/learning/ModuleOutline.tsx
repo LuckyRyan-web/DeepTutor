@@ -97,6 +97,7 @@ export function ModuleOutline({
   const { t } = useTranslation();
   const nextId = topic.next.knowledge_point_id;
   const topicName = topicDisplayName(topic, t);
+  const isSocraticTutor = topic.pedagogy_mode === "socratic_tutor";
 
   return (
     // One block per module rather than one list divided into modules. A
@@ -176,6 +177,7 @@ export function ModuleOutline({
                         objectiveId={point.id}
                         revision={revision}
                         zh={zh}
+                        isSocraticTutor={isSocraticTutor}
                         onClose={() => onSelect(null)}
                         onOverride={onOverride}
                       />
@@ -196,6 +198,7 @@ function ObjectiveDrawer({
   objectiveId,
   revision,
   zh,
+  isSocraticTutor = false,
   onClose,
   onOverride,
 }: {
@@ -203,6 +206,7 @@ function ObjectiveDrawer({
   objectiveId: string;
   revision: number;
   zh: boolean;
+  isSocraticTutor?: boolean;
   onClose: () => void;
   onOverride: (
     objectiveId: string,
@@ -294,6 +298,12 @@ function ObjectiveDrawer({
                     {t("Return to assessment")}
                   </button>
                 </div>
+              ) : isSocraticTutor ? (
+                <p className="text-xs leading-5 text-[var(--muted-foreground)]">
+                  {t(
+                    "Private Tutor mode requires passing the independent 3-question 4-dim exam to unlock next nodes.",
+                  )}
+                </p>
               ) : noteOpen ? (
                 <div>
                   <label className="text-xs font-medium text-[var(--foreground)]">

@@ -82,14 +82,46 @@ def gate_threshold(kp_type: KnowledgeType) -> float:
 def is_assessed_mastered(progress: LearningProgress, kp: KnowledgePoint) -> bool:
     """Whether ``kp`` clears its mastery gate.
 
+    * socratic_tutor: deterministic four-dim gate pass stored on ``tutor_nodes[kp.id]``.
     * MEMORY / PROCEDURE: recency-weighted accuracy ≥ the type's threshold.
     * CONCEPT / DESIGN: a recorded qualitative pass (``mastery_assess``).
     """
+    if progress.pedagogy_mode == "socratic_tutor":
+        node = progress.tutor_nodes.get(kp.id)
+        return bool(node and node.passed)
     if not set(kp.required_visual_tasks).issubset(visual_achievements(progress, kp.id)):
         return False
     if kp.type in QUALITATIVE_TYPES:
         return bool(progress.qualitative_mastery.get(kp.id, False))
     return progress.mastery_levels.get(kp.id, 0.0) >= gate_threshold(kp.type)
+
+
+def is_kp_unlocked(progress: LearningProgress, kp: KnowledgePoint) -> bool:
+    """Whether all prerequisite objectives of ``kp`` have been cleared."""
+    if progress.pedagogy_mode != "socratic_tutor" or not progress.tutor_config.strict_dag_unlock:
+        return True
+    if not kp.prerequisite_ids:
+        return True
+    kps_by_id = {
+        point.id: point for module in progress.modules for point in module.knowledge_points
+    }
+    for prereq_id in kp.prerequisite_ids:
+        prereq = kps_by_id.get(prereq_id)
+        if prereq is None:
+            continue
+        if not is_mastered(progress, prereq):
+            return False
+    return True
+
+
+def list_unlocked_kps(progress: LearningProgress) -> list[KnowledgePoint]:
+    """Return all unlocked, non-mastered knowledge points in module order."""
+    out: list[KnowledgePoint] = []
+    for module in sorted(progress.modules, key=lambda m: m.order):
+        for kp in module.knowledge_points:
+            if not is_mastered(progress, kp) and is_kp_unlocked(progress, kp):
+                out.append(kp)
+    return out
 
 
 def visual_achievements(progress: LearningProgress, kp_id: str) -> list[str]:
@@ -142,6 +174,8 @@ def mastery_source(progress: LearningProgress, kp: KnowledgePoint) -> str:
 
     if is_assessed_mastered(progress, kp):
         return "system"
+    if progress.pedagogy_mode == "socratic_tutor":
+        return ""
     if kp.id in progress.learner_mastery_overrides:
         return "learner"
     return ""
@@ -161,6 +195,11 @@ def is_mastered(progress: LearningProgress, kp: KnowledgePoint) -> bool:
 def display_mastery(progress: LearningProgress, kp: KnowledgePoint) -> float:
     """A 0..1 number for the map UI. Qualitatively-mastered points show full;
     otherwise the recency-weighted accuracy stands in."""
+    if progress.pedagogy_mode == "socratic_tutor":
+        node = progress.tutor_nodes.get(kp.id)
+        if node is not None and node.latest_score is not None:
+            return round(max(0.0, min(1.0, node.latest_score / 100.0)), 3)
+        return 0.0
     if kp.type in QUALITATIVE_TYPES and progress.qualitative_mastery.get(kp.id):
         return _QUALITATIVE_PASS_DISPLAY
     return float(progress.mastery_levels.get(kp.id, 0.0))
@@ -170,8 +209,14 @@ def objective_status(progress: LearningProgress, kp: KnowledgePoint) -> str:
     """``"mastered"`` | ``"learning"`` | ``"new"`` for one knowledge point."""
     if is_mastered(progress, kp):
         return "mastered"
-    seen = any(a.knowledge_point_id == kp.id for a in progress.quiz_attempts) or (
-        kp.id in progress.qualitative_mastery
+    tutor_seen = False
+    if progress.pedagogy_mode == "socratic_tutor":
+        node = progress.tutor_nodes.get(kp.id)
+        tutor_seen = bool(node and (node.turns > 0 or node.attempts > 0))
+    seen = (
+        tutor_seen
+        or any(a.knowledge_point_id == kp.id for a in progress.quiz_attempts)
+        or (kp.id in progress.qualitative_mastery)
     )
     return "learning" if seen else "new"
 
@@ -313,6 +358,66 @@ def next_objective(
         )
 
     deferred_ids = set(progress.deferred_objectives)
+    if progress.pedagogy_mode == "socratic_tutor":
+        threshold = round(progress.tutor_config.gate_threshold / 100.0, 3)
+        if progress.focused_kp_id:
+            f_kp, f_mod_id, f_mod_name = find_knowledge_point(progress, progress.focused_kp_id)
+            if (
+                f_kp is not None
+                and not is_mastered(progress, f_kp)
+                and is_kp_unlocked(progress, f_kp)
+            ):
+                node_state = progress.tutor_nodes.get(f_kp.id)
+                return NextStep(
+                    action="tutor",
+                    module_id=f_mod_id,
+                    module_name=f_mod_name,
+                    knowledge_point_id=f_kp.id,
+                    knowledge_point_name=f_kp.name,
+                    knowledge_point_type=f_kp.type.value,
+                    status=objective_status(progress, f_kp),
+                    gate="four_dim",
+                    mastery=display_mastery(progress, f_kp),
+                    threshold=threshold,
+                    reason=(
+                        "Focused Socratic node — teach one minimal unit at a time until it clears the 4-dim gate."
+                        if not (node_state and node_state.active_gaps)
+                        else "Address the examiner-reported gaps before re-taking the gate exam."
+                    ),
+                )
+
+        deferred_fallback_tutor: NextStep | None = None
+        for module in sorted(progress.modules, key=lambda m: m.order):
+            for kp in module.knowledge_points:
+                if is_mastered(progress, kp) or not is_kp_unlocked(progress, kp):
+                    continue
+                node_state = progress.tutor_nodes.get(kp.id)
+                step = NextStep(
+                    action="tutor",
+                    module_id=module.id,
+                    module_name=module.name,
+                    knowledge_point_id=kp.id,
+                    knowledge_point_name=kp.name,
+                    knowledge_point_type=kp.type.value,
+                    status=objective_status(progress, kp),
+                    gate="four_dim",
+                    mastery=display_mastery(progress, kp),
+                    threshold=threshold,
+                    reason=(
+                        "Address the examiner-reported gaps before re-taking the gate exam."
+                        if node_state and node_state.active_gaps
+                        else "Unlocked Socratic node — guide one step at a time and test via independent exam."
+                    ),
+                )
+                if kp.id in deferred_ids:
+                    if deferred_fallback_tutor is None:
+                        deferred_fallback_tutor = step
+                    continue
+                return step
+        if deferred_fallback_tutor is not None:
+            return deferred_fallback_tutor
+        return NextStep(action="complete", reason="All objectives are mastered.")
+
     due = [
         task
         for task in due_reviews(progress, now=now)
@@ -407,9 +512,12 @@ def map_summary(progress: LearningProgress, *, now: float | None = None) -> dict
                     "id": kp.id,
                     "name": kp.name,
                     "type": kp.type.value,
+                    "brief": kp.brief,
+                    "skill_kind": kp.skill_kind,
                     "prerequisite_ids": list(kp.prerequisite_ids),
                     "topic_source_ids": list(kp.topic_source_ids),
                     "status": status,
+                    "unlocked": is_kp_unlocked(progress, kp),
                     "mastery": round(display_mastery(progress, kp), 3),
                     "mastery_source": mastery_source(progress, kp),
                     "override_note": (
@@ -418,6 +526,11 @@ def map_summary(progress: LearningProgress, *, now: float | None = None) -> dict
                         else ""
                     ),
                     "deferred": kp.id in progress.deferred_objectives,
+                    "tutor_state": (
+                        progress.tutor_nodes[kp.id].model_dump(mode="json")
+                        if kp.id in progress.tutor_nodes
+                        else None
+                    ),
                 }
             )
         modules_out.append(
@@ -435,6 +548,9 @@ def map_summary(progress: LearningProgress, *, now: float | None = None) -> dict
         )
     return {
         "name": path_display_name(progress),
+        "pedagogy_mode": progress.pedagogy_mode,
+        "focused_kp_id": progress.focused_kp_id,
+        "tutor_config": progress.tutor_config.model_dump(mode="json"),
         "counts": counts,
         "due_reviews": len(due_reviews(progress, now=now)),
         "complete": counts["total"] > 0 and counts["mastered"] == counts["total"],
@@ -568,7 +684,9 @@ __all__ = [
     "gate_kind",
     "gate_threshold",
     "is_assessed_mastered",
+    "is_kp_unlocked",
     "is_mastered",
+    "list_unlocked_kps",
     "mastery_source",
     "display_mastery",
     "objective_status",

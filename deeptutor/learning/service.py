@@ -25,6 +25,8 @@ from deeptutor.learning.models import (
     RetryAttempt,
     TopicMetadata,
     TopicSource,
+    TutorConfig,
+    TutorNodeState,
 )
 from deeptutor.learning.objective_relations import (
     ObjectiveRelationError,
@@ -2040,14 +2042,30 @@ class LearningService:
         sources: list[TopicSource],
         relation_refs: dict[str, RelationRefs] | None = None,
         source_aliases: dict[str, str] | None = None,
+        pedagogy_mode: str | None = None,
+        tutor_config: dict[str, Any] | TutorConfig | None = None,
     ) -> LearningProgress:
         """Create a confirmed topic, sources, and route in one transaction."""
 
         if self._store.exists(book_id):
             raise ValueError(f"Mastery topic {book_id!r} already exists")
 
+        resolved_mode = (
+            pedagogy_mode
+            if pedagogy_mode in {"standard", "socratic_tutor"}
+            else metadata.pedagogy_mode
+        )
+        metadata.pedagogy_mode = resolved_mode  # type: ignore[assignment]
+        resolved_tutor_config = (
+            tutor_config
+            if isinstance(tutor_config, TutorConfig)
+            else TutorConfig.model_validate(tutor_config or {})
+        )
+
         def create(tx):
             tx.progress.name = str(name or "").strip()[:_MAX_PATH_NAME_LEN]
+            tx.progress.pedagogy_mode = resolved_mode
+            tx.progress.tutor_config = resolved_tutor_config
             tx.put_topic(metadata, sources)
             applied_modules = [module.model_copy(deep=True) for module in modules]
             self._resolve_final_relations(
@@ -2059,6 +2077,12 @@ class LearningService:
             )
             validate_objective_relations(applied_modules, sources)
             self.replace_modules(tx.progress, applied_modules)
+            if resolved_mode == "socratic_tutor":
+                tx.progress.tutor_nodes = {
+                    kp.id: TutorNodeState()
+                    for module in applied_modules
+                    for kp in module.knowledge_points
+                }
             tx.progress.current_module_id = applied_modules[0].id if applied_modules else ""
             tx.progress.current_kp_index = 0
             tx.touch()
@@ -2070,6 +2094,7 @@ class LearningService:
                         len(module.knowledge_points) for module in modules
                     ),
                     "source_count": len(sources),
+                    "pedagogy_mode": resolved_mode,
                 },
             )
 
@@ -2281,6 +2306,10 @@ class LearningService:
             if kp is None:
                 raise MasteryInteractionError(f"Unknown objective {kp_id!r}")
             if mastered:
+                if tx.progress.pedagogy_mode == "socratic_tutor":
+                    raise ValueError(
+                        "私教闯关模式下不能手动标记为已掌握，请通过独立三题四维考核过关。"
+                    )
                 tx.progress.learner_mastery_overrides[kp_id] = LearnerMasteryOverride(
                     knowledge_point_id=kp_id,
                     note=str(note or "").strip()[:500],
@@ -3378,6 +3407,68 @@ class LearningService:
             },
             **kwargs,
         )
+
+    def update_tutor_config(
+        self,
+        book_id: str,
+        *,
+        pedagogy_mode: str | None = None,
+        config_updates: dict[str, Any] | None = None,
+    ) -> LearningProgress:
+        """Update path-level Socratic tutor mode or config atomically."""
+
+        def _apply(tx):
+            topic = self._store.get_topic(book_id, progress=tx.progress)
+            if pedagogy_mode in {"standard", "socratic_tutor"}:
+                tx.progress.pedagogy_mode = pedagogy_mode
+                if topic is not None:
+                    topic.metadata.pedagogy_mode = pedagogy_mode
+                    tx.put_topic(topic.metadata, topic.sources)
+            if config_updates:
+                merged = tx.progress.tutor_config.model_dump()
+                for key, value in config_updates.items():
+                    if value is not None or key in {"grader_llm", "verify_llm"}:
+                        merged[key] = value
+                tx.progress.tutor_config = TutorConfig.model_validate(merged)
+            if tx.progress.pedagogy_mode == "socratic_tutor":
+                from deeptutor.learning.policy import list_unlocked_kps
+
+                for module in tx.progress.modules:
+                    for kp in module.knowledge_points:
+                        tx.progress.tutor_nodes.setdefault(kp.id, TutorNodeState())
+                if not tx.progress.focused_kp_id:
+                    unlocked = list_unlocked_kps(tx.progress)
+                    if unlocked:
+                        tx.progress.focused_kp_id = unlocked[0].id
+                        tx.progress.current_module_id = unlocked[0].module_id
+            tx.touch()
+            tx.emit(
+                "tutor.config_updated",
+                {"pedagogy_mode": tx.progress.pedagogy_mode},
+            )
+
+        progress, _ = self._store.mutate(book_id, _apply)
+        return progress
+
+    def set_focused_kp(self, book_id: str, kp_id: str) -> LearningProgress:
+        """Focus an unlocked knowledge point in Socratic tutor mode."""
+        from deeptutor.learning.policy import find_knowledge_point, is_kp_unlocked, is_mastered
+
+        def _focus(tx):
+            kp, mod_id, _ = find_knowledge_point(tx.progress, kp_id)
+            if kp is None:
+                raise KeyError(f"Knowledge point {kp_id!r} not found")
+            if tx.progress.pedagogy_mode == "socratic_tutor" and not is_kp_unlocked(tx.progress, kp):
+                raise ValueError(f"节点「{kp.name}」的前置依赖尚未掌握，暂未解锁。")
+            if is_mastered(tx.progress, kp):
+                raise ValueError(f"节点「{kp.name}」已经掌握过关。")
+            tx.progress.focused_kp_id = kp.id
+            tx.progress.current_module_id = mod_id
+            tx.touch()
+            tx.emit("tutor.kp_focused", {"kp_id": kp.id})
+
+        progress, _ = self._store.mutate(book_id, _focus)
+        return progress
 
 
 __all__ = [

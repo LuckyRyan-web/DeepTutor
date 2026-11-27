@@ -115,6 +115,15 @@ function tableReasoningEffortOptions(
 
   if (provider === "gemini" || modelName.includes("gemini")) {
     if (
+      modelName.includes("gemini-4-neon") ||
+      modelName.includes("gemini-4-hydrogen")
+    ) {
+      return options(["low", "medium", "high", "xhigh"], current);
+    }
+    if (modelName.includes("gemini-4")) {
+      return options(["low", "medium", "high"], current);
+    }
+    if (
       modelName.includes("gemini-3") ||
       modelName.includes("gemini-2.5-pro")
     ) {

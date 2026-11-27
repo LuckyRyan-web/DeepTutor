@@ -167,6 +167,7 @@ interface StandaloneComposerProps {
   inputPlaceholderCompletion?: string;
   /** Context shown inside the box above the text. See ChatComposer. */
   inputHeader?: React.ReactNode;
+  onInputTextChange?: (val: string) => void;
   /**
    * Capability chip contents. Defaults to a locked "Chat" entry — pass a
    * one-entry list to relabel it, or several to make the chip a picker.
@@ -239,6 +240,7 @@ function StandaloneComposerImpl({
   inputPlaceholder,
   inputPlaceholderCompletion,
   inputHeader,
+  onInputTextChange,
   capabilities,
   activeCapValue,
   onSelectCapability,
@@ -997,6 +999,7 @@ function StandaloneComposerImpl({
         inputPlaceholder={inputPlaceholder}
         inputPlaceholderCompletion={inputPlaceholderCompletion}
         inputHeader={inputHeader}
+        onInputTextChange={onInputTextChange}
       />
 
       <NotebookRecordPicker

@@ -19,6 +19,7 @@ import {
   MessageCircle,
   PanelRight,
   Sparkles,
+  X,
 } from "lucide-react";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
@@ -42,8 +43,24 @@ import { useResearchOutlineContinuation } from "@/hooks/useResearchOutlineContin
 import {
   fetchMasteryAskHint,
   setMasterySessionMode as setMasterySessionMode_api,
+  type MapKnowledgePoint,
   type MasteryTopic,
 } from "@/lib/learning-api";
+import {
+  createTutorExam,
+  discardTutorExam,
+  fetchCurrentTutorExam,
+  fetchTutorVerifications,
+  focusTutorKp,
+  gradeTutorExam,
+  updateTutorConfig,
+  verifyTutorReply,
+  type TutorConfigPatch,
+  type TutorExam,
+  type TutorExamAttachment,
+  type VerifyResult,
+} from "@/lib/tutor-api";
+import { stripTutorStatusLine } from "@/lib/tutor-commands";
 import { notify } from "@/lib/notifications";
 import { copyText } from "@/lib/clipboard";
 import { consumePendingPrompt } from "@/lib/pending-prompt";
@@ -65,6 +82,12 @@ import { topicDisplayName, type Translate } from "./format";
 
 import { ProgressRing } from "./ProgressRing";
 import { StudyOutline } from "./StudyOutline";
+import { TutorDiagnosePanel } from "./TutorDiagnosePanel";
+import { TutorExamCard } from "./TutorExamCard";
+import { TutorGateHeaderBar } from "./TutorGateHeaderBar";
+import { TutorGateResultCard } from "./TutorGateResultCard";
+import { TutorKnowledgeMap } from "./TutorKnowledgeMap";
+import { TutorVerifyBar } from "./TutorVerifyBar";
 
 const OUTLINE_STORAGE_KEY = "dt.mastery.outline";
 
@@ -203,6 +226,8 @@ export function MasteryStudy({
   const confirmResearchOutline = useResearchOutlineContinuation();
   const {
     topic,
+    setTopic,
+    refreshTopic,
     topicError,
     knowledgeBases,
     sessionError,
@@ -212,6 +237,37 @@ export function MasteryStudy({
     pathId,
     routeSessionId,
     requestedMode,
+  );
+  const isSocraticTutor = topic?.pedagogy_mode === "socratic_tutor";
+  const allMapPoints = useMemo(() => {
+    const list: MapKnowledgePoint[] = [];
+    for (const mod of topic?.map.modules ?? []) {
+      for (const kp of mod.knowledge_points ?? []) {
+        list.push(kp);
+      }
+    }
+    return list;
+  }, [topic]);
+  const activePoint = useMemo(() => {
+    if (!topic) return null;
+    const preferredId = topic.focused_kp_id || topic.next?.knowledge_point_id;
+    if (preferredId) {
+      const matched = allMapPoints.find((kp) => kp.id === preferredId);
+      if (matched) return matched;
+    }
+    return (
+      allMapPoints.find(
+        (kp) => kp.unlocked !== false && kp.status !== "mastered",
+      ) ??
+      allMapPoints[0] ??
+      null
+    );
+  }, [allMapPoints, topic]);
+  const showDiagnosePanel = Boolean(
+    isSocraticTutor &&
+      topic &&
+      topic.map.counts.total === 0 &&
+      sessionMode === "outline",
   );
   const hasMessages = state.messages.length > 0;
   const prefillInputRef = useRef<((text: string) => void) | null>(null);
@@ -509,7 +565,7 @@ export function MasteryStudy({
 
   useMasteryOpening({
     pathId,
-    topicReady: Boolean(topic),
+    topicReady: Boolean(topic) && !showDiagnosePanel,
     hasMessages,
     sessionLoading,
     sessionError,
@@ -553,6 +609,208 @@ export function MasteryStudy({
   );
   const locationInBar = usePageBarOffers("instance");
 
+  const [openExam, setOpenExam] = useState<TutorExam | null>(null);
+  const [latestGradedExam, setLatestGradedExam] = useState<TutorExam | null>(
+    null,
+  );
+  const [examBusy, setExamBusy] = useState(false);
+  const [tutorBannerError, setTutorBannerError] = useState<string | null>(null);
+  const [mapModalOpen, setMapModalOpen] = useState(false);
+  const [verifications, setVerifications] = useState<
+    Record<string, VerifyResult>
+  >({});
+  const [verifyingKey, setVerifyingKey] = useState<string | null>(null);
+  const [verifyErrors, setVerifyErrors] = useState<Record<string, string>>({});
+  const examCardRef = useRef<HTMLDivElement | null>(null);
+
+  useEffect(() => {
+    if (!isSocraticTutor || !activePoint?.id) return;
+    let cancelled = false;
+    void fetchCurrentTutorExam(pathId, activePoint.id)
+      .then((res) => {
+        if (cancelled) return;
+        setOpenExam(res.open_exam);
+        setLatestGradedExam(res.latest_graded);
+      })
+      .catch(() => {
+        // Keep current state on transient network error
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [activePoint?.id, isSocraticTutor, pathId]);
+
+  useEffect(() => {
+    if (!isSocraticTutor || !state.sessionId) return;
+    let cancelled = false;
+    void fetchTutorVerifications(pathId, state.sessionId)
+      .then((res) => {
+        if (!cancelled) {
+          setVerifications(res.verifications ?? {});
+        }
+      })
+      .catch(() => {
+        // Cached verifications are best-effort
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [isSocraticTutor, pathId, state.sessionId]);
+
+  useEffect(() => {
+    if (!mapModalOpen) return;
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key === "Escape") setMapModalOpen(false);
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [mapModalOpen]);
+
+  const handleUpdateTutorConfig = useCallback(
+    async (patch: TutorConfigPatch) => {
+      setTutorBannerError(null);
+      try {
+        const updated = await updateTutorConfig(pathId, patch);
+        setTopic(updated);
+        refreshTopic();
+      } catch (reason: unknown) {
+        setTutorBannerError(
+          reason instanceof Error
+            ? reason.message
+            : t("Failed to update tutor configuration."),
+        );
+      }
+    },
+    [pathId, refreshTopic, setTopic, t],
+  );
+
+  const handleStartExam = useCallback(async () => {
+    if (!isSocraticTutor || !activePoint) return;
+    setTutorBannerError(null);
+    if (openExam && openExam.kp_id === activePoint.id) {
+      examCardRef.current?.scrollIntoView({ behavior: "smooth", block: "nearest" });
+      return;
+    }
+    setExamBusy(true);
+    try {
+      const created = await createTutorExam(pathId, {
+        kp_id: activePoint.id,
+        session_id: state.sessionId ?? undefined,
+      });
+      setOpenExam(created);
+      setLatestGradedExam(null);
+      queueMicrotask(() => {
+        examCardRef.current?.scrollIntoView({ behavior: "smooth", block: "nearest" });
+      });
+    } catch (reason: unknown) {
+      setTutorBannerError(
+        reason instanceof Error
+          ? reason.message
+          : t("Failed to create formal exam."),
+      );
+    } finally {
+      setExamBusy(false);
+    }
+  }, [activePoint, isSocraticTutor, openExam, pathId, state.sessionId, t]);
+
+  const handleGradeExam = useCallback(
+    async (answers: string[], attachments: TutorExamAttachment[]) => {
+      if (!openExam) return;
+      setExamBusy(true);
+      setTutorBannerError(null);
+      try {
+        const res = await gradeTutorExam(pathId, openExam.exam_id, {
+          answers,
+          attachments,
+          session_id: state.sessionId ?? undefined,
+        });
+        setOpenExam(null);
+        setLatestGradedExam(res.exam);
+        setTopic(res.topic);
+        refreshTopic();
+      } catch (reason: unknown) {
+        setTutorBannerError(
+          reason instanceof Error
+            ? reason.message
+            : t("Failed to grade exam submission."),
+        );
+      } finally {
+        setExamBusy(false);
+      }
+    },
+    [openExam, pathId, refreshTopic, setTopic, state.sessionId, t],
+  );
+
+  const handleFocusNode = useCallback(
+    async (kpId: string) => {
+      setTutorBannerError(null);
+      try {
+        const updated = await focusTutorKp(pathId, kpId);
+        setTopic(updated);
+        refreshTopic();
+        setMapModalOpen(false);
+        setLatestGradedExam(null);
+      } catch (reason: unknown) {
+        setTutorBannerError(
+          reason instanceof Error
+            ? reason.message
+            : t("Failed to switch focused node."),
+        );
+      }
+    },
+    [pathId, refreshTopic, setTopic, t],
+  );
+
+  const handleDiscardExam = useCallback(async () => {
+    if (!openExam) return;
+    setExamBusy(true);
+    setTutorBannerError(null);
+    try {
+      await discardTutorExam(pathId, openExam.exam_id);
+      setOpenExam(null);
+    } catch (reason: unknown) {
+      setTutorBannerError(
+        reason instanceof Error
+          ? reason.message
+          : t("Failed to discard open exam."),
+      );
+    } finally {
+      setExamBusy(false);
+    }
+  }, [openExam, pathId, t]);
+
+  const handleVerifyMessage = useCallback(
+    async (msgKey: string, text: string) => {
+      if (!isSocraticTutor) return;
+      setVerifyingKey(msgKey);
+      setVerifyErrors((prev) => {
+        const next = { ...prev };
+        delete next[msgKey];
+        return next;
+      });
+      try {
+        const res = await verifyTutorReply(pathId, {
+          session_id: state.sessionId ?? "",
+          message_key: msgKey,
+          text: stripTutorStatusLine(text),
+          web_search: Boolean(topic?.tutor_config?.web_search_enabled),
+        });
+        setVerifications((prev) => ({ ...prev, [msgKey]: res }));
+      } catch (reason: unknown) {
+        setVerifyErrors((prev) => ({
+          ...prev,
+          [msgKey]:
+            reason instanceof Error
+              ? reason.message
+              : t("Fact verification failed."),
+        }));
+      } finally {
+        setVerifyingKey((curr) => (curr === msgKey ? null : curr));
+      }
+    },
+    [isSocraticTutor, pathId, state.sessionId, t, topic?.tutor_config?.web_search_enabled],
+  );
+
   if (!topic && !topicError) {
     return (
       <div className="mastery-shell flex h-full items-center justify-center text-[var(--muted-foreground)]">
@@ -580,6 +838,18 @@ export function MasteryStudy({
       </div>
     );
   }
+
+  const visibleOpenExam =
+    isSocraticTutor && openExam && openExam.kp_id === activePoint?.id
+      ? openExam
+      : null;
+  const visibleGradedExam =
+    isSocraticTutor &&
+    !visibleOpenExam &&
+    latestGradedExam &&
+    latestGradedExam.kp_id === activePoint?.id
+      ? latestGradedExam
+      : null;
 
   const displayName = topicDisplayName(topic, t);
   const waypoint = currentWaypoint(topic, displayName, t);
@@ -741,6 +1011,32 @@ export function MasteryStudy({
                     {t(MODE_PRESENTATION[sessionMode].noteKey)}
                   </p>
                 )}
+                {showDiagnosePanel && (
+                  <TutorDiagnosePanel
+                    pathId={pathId}
+                    onRoadmapBuilt={(nextTopic) => {
+                      setTopic(nextTopic);
+                      refreshTopic();
+                      changeMode("study");
+                    }}
+                  />
+                )}
+                {isSocraticTutor && total > 0 && sessionMode !== "outline" && (
+                  <TutorGateHeaderBar
+                    topic={topic}
+                    activePoint={activePoint}
+                    hasOpenExam={Boolean(visibleOpenExam)}
+                    examLoading={examBusy}
+                    onStartExam={() => void handleStartExam()}
+                    onOpenMap={() => setMapModalOpen(true)}
+                    onUpdateConfig={handleUpdateTutorConfig}
+                  />
+                )}
+                {isSocraticTutor && tutorBannerError && (
+                  <div className="mb-4 rounded-xl border border-red-500/30 bg-red-500/10 px-3.5 py-2 text-xs text-red-700 dark:text-red-300">
+                    {tutorBannerError}
+                  </div>
+                )}
                 {sessionLoading ? (
                   <div className="flex min-h-[45vh] flex-col items-center justify-center text-sm text-[var(--muted-foreground)]">
                     <Loader2 className="mb-3 h-5 w-5 animate-spin" />
@@ -763,6 +1059,7 @@ export function MasteryStudy({
                     </Link>
                   </div>
                 ) : !hasMessages ? (
+                  showDiagnosePanel ? null : (
                   // Reached only when nothing was sent for the learner — a
                   // study conversation, or an opening the send refused. It
                   // therefore has to offer a way in rather than describing
@@ -802,6 +1099,7 @@ export function MasteryStudy({
                       })}
                     </div>
                   </div>
+                  )
                 ) : (
                   <div className="space-y-9">
                     {sessionMode === "outline" && total > 0 && (
@@ -870,8 +1168,110 @@ export function MasteryStudy({
                       availableKbNames={new Set(knowledgeBases)}
                       kbDisplayNames={kbDisplayNames}
                       showModeBadge={false}
+                      renderAssistantFooter={
+                        isSocraticTutor
+                          ? (msg, index) => {
+                              const msgKey =
+                                msg.id != null ? String(msg.id) : `idx:${index}`;
+                              if (!msg.content.trim()) return null;
+                              return (
+                                <TutorVerifyBar
+                                  result={verifications[msgKey] ?? null}
+                                  busy={verifyingKey === msgKey}
+                                  error={verifyErrors[msgKey] ?? null}
+                                  onVerify={() =>
+                                    void handleVerifyMessage(msgKey, msg.content)
+                                  }
+                                />
+                              );
+                            }
+                          : undefined
+                      }
                     />
                   </div>
+                )}
+                {isSocraticTutor && visibleOpenExam && (
+                  <div ref={examCardRef}>
+                    <TutorExamCard
+                      exam={visibleOpenExam}
+                      busy={examBusy}
+                      onSubmit={(answers, attachments) =>
+                        void handleGradeExam(answers, attachments)
+                      }
+                      onDismiss={() => setOpenExam(null)}
+                      onDiscard={() => void handleDiscardExam()}
+                    />
+                  </div>
+                )}
+                {isSocraticTutor && visibleGradedExam && (
+                  <TutorGateResultCard
+                    exam={visibleGradedExam}
+                    onRetake={() => void handleStartExam()}
+                    onRemediate={(gaps) => {
+                      setLatestGradedExam(null);
+                      submit(
+                        t(
+                          "Please re-teach these exam gaps before I retake the gate: {{gaps}}",
+                          { gaps: gaps.join("; ") },
+                        ),
+                      );
+                    }}
+                    onNextNode={() => {
+                      const nextId = topic.next?.knowledge_point_id;
+                      setLatestGradedExam(null);
+                      if (nextId && nextId !== activePoint?.id) {
+                        void handleFocusNode(nextId);
+                      } else {
+                        setMapModalOpen(true);
+                      }
+                    }}
+                    onDeferNode={() => {
+                      const alt = allMapPoints.find(
+                        (kp) =>
+                          kp.id !== activePoint?.id &&
+                          kp.unlocked !== false &&
+                          kp.status !== "mastered",
+                      );
+                      setLatestGradedExam(null);
+                      if (alt) {
+                        void handleFocusNode(alt.id);
+                      } else {
+                        setMapModalOpen(true);
+                      }
+                    }}
+                    onSplitInOutline={() => {
+                      setLatestGradedExam(null);
+                      changeMode("outline");
+                      if (activePoint?.name) {
+                        prefillInputRef.current?.(
+                          t(
+                            "Please split the stuck node “{{name}}” into smaller prerequisite steps.",
+                            { name: activePoint.name },
+                          ),
+                        );
+                      }
+                    }}
+                    onReviewPrereq={
+                      activePoint?.prerequisite_ids?.length
+                        ? () => {
+                            const prereqNames = activePoint.prerequisite_ids
+                              .map(
+                                (id) =>
+                                  allMapPoints.find((kp) => kp.id === id)?.name ||
+                                  id,
+                              )
+                              .join(", ");
+                            setLatestGradedExam(null);
+                            submit(
+                              t(
+                                "I've failed “{{name}}” 3 times. Let's step back and solidify its prerequisites ({{prereqs}}) before retrying.",
+                                { name: activePoint.name, prereqs: prereqNames },
+                              ),
+                            );
+                          }
+                        : undefined
+                    }
+                  />
                 )}
                 <div ref={messagesEndRef} className="h-px" />
               </div>
@@ -897,12 +1297,59 @@ export function MasteryStudy({
                 askHint={askHint}
                 disabled={sessionLoading}
                 prefillInputRef={prefillInputRef}
+                pedagogyMode={topic.pedagogy_mode}
+                onTriggerFormalExam={
+                  isSocraticTutor ? () => void handleStartExam() : undefined
+                }
+                onOpenKnowledgeMap={
+                  isSocraticTutor ? () => setMapModalOpen(true) : undefined
+                }
               />
             </div>
           )}
         </section>
       </div>
 
+      {isSocraticTutor && mapModalOpen && (
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-label={t("Knowledge map")}
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4 backdrop-blur-xs"
+          onClick={() => setMapModalOpen(false)}
+        >
+          <div
+            className="max-h-[85vh] w-full max-w-5xl overflow-y-auto rounded-2xl border border-[var(--border)] bg-[var(--card)] p-5 shadow-xl"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="mb-4 flex items-center justify-between gap-2 border-b border-[var(--border)] pb-3">
+              <div>
+                <h2 className="text-base font-semibold text-[var(--foreground)]">
+                  {t("Knowledge map")}
+                </h2>
+                <p className="text-xs text-[var(--muted-foreground)]">
+                  {t(
+                    "Click any unlocked node to focus tutoring and track prerequisite gates.",
+                  )}
+                </p>
+              </div>
+              <button
+                type="button"
+                aria-label={t("Close")}
+                onClick={() => setMapModalOpen(false)}
+                className="rounded-lg p-1.5 text-[var(--muted-foreground)] transition hover:bg-[var(--accent)] hover:text-[var(--foreground)]"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+            <TutorKnowledgeMap
+              map={topic.map}
+              activeKpId={activePoint?.id}
+              onSelectNode={(kpId) => void handleFocusNode(kpId)}
+            />
+          </div>
+        </div>
+      )}
       {celebration && (
         <LevelUpCelebration
           key={celebration.key}

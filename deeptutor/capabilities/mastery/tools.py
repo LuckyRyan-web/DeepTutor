@@ -122,6 +122,51 @@ _BUILD_SHAPE_ERROR = (
 logger = logging.getLogger(__name__)
 
 
+def _socratic_study_gate_refusal(
+    progress: LearningProgress | None,
+    kwargs: dict[str, Any],
+    *,
+    tool_name: str = "",
+) -> ToolResult | None:
+    if progress is None or getattr(progress, "pedagogy_mode", "standard") != "socratic_tutor":
+        return None
+    explicit_mode = enforced_mode(kwargs.get("_mastery_session_mode"))
+    active_mode = normalize_mode(kwargs.get("_mastery_session_mode"))
+    if tool_name in {"mastery_build", "mastery_revise"}:
+        if explicit_mode == "outline":
+            return None
+        return ToolResult(
+            content=(
+                "This path is in Socratic Private Tutor (`socratic_tutor`) mode. "
+                f"Outline mutation tool `{tool_name}` cannot run outside explicit 'outline' mode "
+                "so the gated prerequisite DAG cannot be bypassed mid-study."
+            ),
+            success=False,
+        )
+    if active_mode == "outline":
+        return None
+    if tool_name == "mastery_defer_objective":
+        return ToolResult(
+            content=(
+                "This path is in Socratic Private Tutor (`socratic_tutor`) mode. "
+                "Do not call mastery_defer_objective to skip a gated node or unlock downstream prerequisites; "
+                "guide the learner through the gaps or have them switch focus explicitly in the Knowledge Map."
+            ),
+            success=False,
+        )
+    if active_mode != "study":
+        return None
+    return ToolResult(
+        content=(
+            "This path is in Socratic Private Tutor (`socratic_tutor`) study mode. "
+            "Formal testing and pass/fail gating are handled exclusively by the independent 3-question "
+            "examiner when the learner clicks「考我」. Do not call mastery_quiz, mastery_grade, or "
+            "mastery_assess in study mode; continue Socratic guidance or invite the learner to click「考我」."
+        ),
+        success=False,
+    )
+
+
 def _new_service() -> LearningService:
     from deeptutor.learning.service import LearningService
     from deeptutor.learning.storage import LearningStore
@@ -1286,6 +1331,9 @@ class MasteryQuizTool(BaseTool):
         progress = _load_path(service, path_id)
         if progress is None:
             return _no_built_path_result("mastery_quiz")
+        socratic_refusal = _socratic_study_gate_refusal(progress, kwargs)
+        if socratic_refusal is not None:
+            return socratic_refusal
         pending_action = kwargs.get("pending_action", "retain")
         resume_id = kwargs.get("resume_question_id")
         # Model adapters may include blank optional strings in tool arguments.
@@ -1695,6 +1743,9 @@ class MasteryGradeTool(BaseTool):
             else kwargs.get("answer") or ""
         )
         service = _new_service()
+        socratic_refusal = _socratic_study_gate_refusal(_load_path(service, path_id), kwargs)
+        if socratic_refusal is not None:
+            return socratic_refusal
         # Scheduling follows the path's bound review strategy (#1908).
         scheduler = scheduler_for_path(service.store, path_id)
         submitted_question_id = str(kwargs.get("question_id") or "").strip()
@@ -2033,6 +2084,9 @@ class MasteryAssessTool(BaseTool):
         progress = _load_path(service, path_id)
         if progress is None:
             return _no_built_path_result("mastery_assess")
+        socratic_refusal = _socratic_study_gate_refusal(progress, kwargs)
+        if socratic_refusal is not None:
+            return socratic_refusal
         scope = _review_scope_refusal(kwargs, progress, kp_id)
         if scope is not None:
             return scope
@@ -2339,8 +2393,14 @@ class MasteryDeferObjectiveTool(BaseTool):
         from deeptutor.learning.service import MasteryInteractionError
 
         service = _new_service()
-        if _load_path(service, path_id) is None:
+        progress = _load_path(service, path_id)
+        if progress is None:
             return _no_built_path_result("mastery_defer_objective")
+        socratic_refusal = _socratic_study_gate_refusal(
+            progress, kwargs, tool_name="mastery_defer_objective"
+        )
+        if socratic_refusal is not None:
+            return socratic_refusal
         try:
             progress, details = service.defer_objective(
                 path_id,
@@ -2486,6 +2546,12 @@ class MasteryBuildTool(BaseTool):
             mode = "replace"
 
         service = _new_service()
+        existing_progress = _load_path(service, path_id)
+        socratic_refusal = _socratic_study_gate_refusal(
+            existing_progress, kwargs, tool_name="mastery_build"
+        )
+        if socratic_refusal is not None:
+            return socratic_refusal
         new_modules, relation_refs, error = _parse_modules_with_refs(
             kwargs.get("modules"),
             path_id,
@@ -3034,6 +3100,12 @@ class MasteryReviseTool(BaseTool):
         if action not in (None, "preview", "commit"):
             return ToolResult(content="Use action preview or commit, or omit it.", success=False)
         service = _new_service()
+        existing_progress = _load_path(service, path_id)
+        socratic_refusal = _socratic_study_gate_refusal(
+            existing_progress, kwargs, tool_name="mastery_revise"
+        )
+        if socratic_refusal is not None:
+            return socratic_refusal
         kwargs = _omitting_idle_placeholders(kwargs, commit=action == "commit")
         if action == "commit":
             if any(

@@ -1967,6 +1967,7 @@ export const ChatMessageList = memo(function ChatMessageList({
   onLoadMessageTrace,
   onReleaseMessageTrace,
   assistantActions,
+  renderAssistantFooter,
   compactActions = false,
   threadsByMessageId,
   onOpenThread,
@@ -2045,6 +2046,7 @@ export const ChatMessageList = memo(function ChatMessageList({
   /** A surface's own actions on a finished reply, after the shared ones —
    *  the note companion's "add to the page" lives here. */
   assistantActions?: (message: ChatMessageItem) => ReactNode;
+  renderAssistantFooter?: (message: ChatMessageItem, index: number) => ReactNode;
   /** A narrow side surface keeps only copy, regenerate and its own actions:
    *  read-aloud, delete and the usage line belong to the full chat. */
   compactActions?: boolean;
@@ -2550,6 +2552,7 @@ export const ChatMessageList = memo(function ChatMessageList({
                 )}
               </div>
             )}
+            {!isActiveAssistant && renderAssistantFooter?.(msg, i)}
             {(() => {
               const threads = threadsForMessage(msg.id);
               return threads?.length && onOpenThread && onDeleteThread ? (

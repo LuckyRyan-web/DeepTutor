@@ -310,6 +310,7 @@ export default memo(function ChatComposer({
   showCapabilityChip = true,
   docked = false,
   trayEnd,
+  onInputTextChange,
 }: {
   taskSessionId?: string | null;
   draftTaskIds?: string[];
@@ -493,6 +494,8 @@ export default memo(function ChatComposer({
   docked?: boolean;
   /** A surface's own control at the far end of the tray (who answers). */
   trayEnd?: ReactNode;
+  /** Live notification whenever the draft text updates (for slash-command palettes). */
+  onInputTextChange?: (val: string) => void;
 }) {
   const { t } = useTranslation();
   const capabilityLabel = useCapabilityLabel();
@@ -765,10 +768,17 @@ export default memo(function ChatComposer({
     if (!capMenuOpen) setMoreCapsOpen(false);
   }
 
+  const onInputTextChangeRef = useRef(onInputTextChange);
+
+  useEffect(() => {
+    onInputTextChangeRef.current = onInputTextChange;
+  }, [onInputTextChange]);
+
   useEffect(() => {
     if (!prefillInputRef) return;
     prefillInputRef.current = (text: string) => {
       inputHandleRef.current?.setValue(text);
+      onInputTextChangeRef.current?.(text);
     };
     return () => {
       if (prefillInputRef) prefillInputRef.current = null;
@@ -851,6 +861,7 @@ export default memo(function ChatComposer({
   // doesn't get re-rendered just because we observed a content-empty toggle.
   const handleInputChange = useCallback((val: string) => {
     draftTextRef.current = val;
+    onInputTextChangeRef.current?.(val);
     const next = !!val.trim();
     setHasContent((prev) => (prev === next ? prev : next));
     if (suppressDraftSaveRef.current) return;
@@ -888,6 +899,7 @@ export default memo(function ChatComposer({
       suppressDraftSaveRef.current = true;
       inputHandleRef.current?.clear();
       draftTextRef.current = "";
+      onInputTextChangeRef.current?.("");
       queueMicrotask(() => {
         suppressDraftSaveRef.current = false;
       });

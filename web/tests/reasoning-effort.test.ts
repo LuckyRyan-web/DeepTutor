@@ -31,6 +31,17 @@ test("Gemini 3 and 2.5 Pro do not list the invalid none effort", () => {
   assert.equal(values("gemini", "gemini-2.5-pro").includes("none"), false);
 });
 
+test("Gemini 4 exposes low..high (plus xhigh for Neon and Hydrogen) without none or minimal", () => {
+  for (const model of ["gemini-4-argon", "gemini-4-carbon"]) {
+    assert.deepEqual(values("gemini", model), ["", "low", "medium", "high"]);
+  }
+  for (const model of ["gemini-4-neon", "gemini-4-hydrogen"]) {
+    assert.deepEqual(values("gemini", model), ["", "low", "medium", "high", "xhigh"]);
+  }
+  assert.equal(values("gemini", "gemini-4-neon").includes("minimal"), false);
+  assert.equal(values("gemini", "gemini-4-neon").includes("none"), false);
+});
+
 test("a stored value this table excludes stays visible so it can be reset", () => {
   // The recovery path for a profile already sending a rejected value: it has
   // to be selectable to be switched back to Auto.

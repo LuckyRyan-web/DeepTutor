@@ -17,6 +17,7 @@ import {
   LayoutGrid,
   List,
   Loader2,
+  Map as MapIcon,
   MoreHorizontal,
   PencilRuler,
   Radio,
@@ -43,7 +44,15 @@ import { PathTitle } from "@/components/space/learning/PathTitle";
 import { MasteryPathCrumb } from "@/components/layout/instance-crumbs";
 import { ReviewTrail } from "@/components/space/learning/ReviewTrail";
 import { SessionCamp } from "@/components/space/learning/SessionCamp";
+import { TutorKnowledgeMap } from "@/components/space/learning/TutorKnowledgeMap";
+import { TutorNoteCard } from "@/components/space/learning/TutorNoteCard";
 import { useMasteryPathActivity } from "@/hooks/useMasteryPathActivity";
+import {
+  fetchTutorNotes,
+  focusTutorKp,
+  generateTutorNote,
+  type TutorNoteEntry,
+} from "@/lib/tutor-api";
 import {
   deleteProgress,
   fetchMasteryTopic,
@@ -84,10 +93,17 @@ export default function MasteryTopicPage() {
   const [confirmAction, setConfirmAction] = useState<"reset" | "delete" | null>(
     null,
   );
-  const [topicView, setTopicView] = useState<"outline" | "board">("outline");
+  const [topicView, setTopicView] = useState<
+    "outline" | "board" | "map" | "notes"
+  >("outline");
   const [board, setBoard] = useState<BoardResult | null>(null);
   const [boardError, setBoardError] = useState(false);
   const [boardRequestNonce, setBoardRequestNonce] = useState(0);
+  const [tutorNotes, setTutorNotes] = useState<TutorNoteEntry[] | null>(null);
+  const [tutorNotesError, setTutorNotesError] = useState<string | null>(null);
+  const [generatingNoteKpId, setGeneratingNoteKpId] = useState<string | null>(
+    null,
+  );
   const [mutationBusy, setMutationBusy] = useState(false);
   const [retentionBusy, setRetentionBusy] = useState(false);
   const [retentionError, setRetentionError] = useState<string | null>(null);
@@ -189,6 +205,63 @@ export default function MasteryTopicPage() {
       });
     return () => controller.abort();
   }, [activity.revision, boardRequestNonce, pathId, topicView]);
+
+  useEffect(() => {
+    if (topicView !== "notes" || topic?.pedagogy_mode !== "socratic_tutor") {
+      return;
+    }
+    let cancelled = false;
+    void fetchTutorNotes(pathId)
+      .then((res) => {
+        if (cancelled) return;
+        setTutorNotes(res.notes);
+        setTutorNotesError(null);
+      })
+      .catch((reason: unknown) => {
+        if (cancelled) return;
+        setTutorNotesError(
+          reason instanceof Error
+            ? reason.message
+            : t("Failed to load tutor notes."),
+        );
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [activity.revision, pathId, t, topic?.pedagogy_mode, topicView]);
+
+  const handleFocusDagNode = async (kpId: string) => {
+    try {
+      const updated = await focusTutorKp(pathId, kpId);
+      setTopic(updated);
+      activity.refresh();
+      router.push(masterySessionRoute(pathId, "study"));
+    } catch (reason: unknown) {
+      setError(
+        reason instanceof Error
+          ? reason.message
+          : t("Failed to focus selected node."),
+      );
+    }
+  };
+
+  const handleGenerateNote = async (kpId: string, force: boolean) => {
+    setGeneratingNoteKpId(kpId);
+    setTutorNotesError(null);
+    try {
+      await generateTutorNote(pathId, kpId, force);
+      const refreshed = await fetchTutorNotes(pathId);
+      setTutorNotes(refreshed.notes);
+    } catch (reason: unknown) {
+      setTutorNotesError(
+        reason instanceof Error
+          ? reason.message
+          : t("Failed to generate study note."),
+      );
+    } finally {
+      setGeneratingNoteKpId((curr) => (curr === kpId ? null : curr));
+    }
+  };
 
   useEffect(() => {
     if (!selectedId || !topic) return;
@@ -616,12 +689,14 @@ export default function MasteryTopicPage() {
                 )}
               </p>
               <Link
-                onClick={() =>
-                  setPendingPrompt(
-                    masteryOpeningMessage("outline", t),
-                    MASTERY_OPENING_SCOPE,
-                  )
-                }
+                onClick={() => {
+                  if (topic.pedagogy_mode !== "socratic_tutor") {
+                    setPendingPrompt(
+                      masteryOpeningMessage("outline", t),
+                      MASTERY_OPENING_SCOPE,
+                    );
+                  }
+                }}
                 href={masterySessionRoute(pathId, "outline")}
                 className="mt-5 inline-flex h-10 items-center gap-2 rounded-xl bg-[var(--primary)] px-4 text-sm font-medium text-[var(--primary-foreground)] transition hover:opacity-90"
               >
@@ -652,6 +727,12 @@ export default function MasteryTopicPage() {
                     [
                       ["outline", List, t("Outline")],
                       ["board", LayoutGrid, t("Board")],
+                      ...(topic.pedagogy_mode === "socratic_tutor"
+                        ? ([
+                            ["map", MapIcon, t("Knowledge map")],
+                            ["notes", BookOpen, t("Notes")],
+                          ] as const)
+                        : []),
                     ] as const
                   ).map(([value, Icon, label]) => (
                     <button
@@ -698,6 +779,59 @@ export default function MasteryTopicPage() {
                   onSelect={setSelectedId}
                   onOverride={handleOverride}
                 />
+              ) : topicView === "map" ? (
+                <TutorKnowledgeMap
+                  map={topic.map}
+                  onSelectNode={(kpId) => void handleFocusDagNode(kpId)}
+                />
+              ) : topicView === "notes" ? (
+                <div className="space-y-4">
+                  <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-[var(--border)] bg-[var(--card)] px-4 py-2.5">
+                    <span className="text-xs text-[var(--muted-foreground)]">
+                      {t(
+                        "Personalized mastery notes synthesize key mechanisms, pitfalls you hit, and self-test prompts.",
+                      )}
+                    </span>
+                    <Link
+                      href={scopedUrl(
+                        `/learning/mastery/${encodeURIComponent(pathId)}/notes`,
+                      )}
+                      className="inline-flex items-center gap-1.5 rounded-lg bg-[var(--primary)] px-3 py-1.5 text-xs font-medium text-[var(--primary-foreground)] transition hover:opacity-90"
+                    >
+                      <BookOpen className="h-3.5 w-3.5" />
+                      {t("Open Printable Notes")}
+                    </Link>
+                  </div>
+                  {tutorNotesError && (
+                    <div className="rounded-xl border border-red-500/30 bg-red-500/10 px-3.5 py-2 text-xs text-red-700 dark:text-red-300">
+                      {tutorNotesError}
+                    </div>
+                  )}
+                  {!tutorNotes && !tutorNotesError ? (
+                    <div className="dt-panel min-h-40 items-center justify-center">
+                      <Loader2 className="h-5 w-5 animate-spin text-[var(--muted-foreground)]" />
+                    </div>
+                  ) : tutorNotes && tutorNotes.length === 0 ? (
+                    <p className="dt-panel p-6 text-center text-sm text-[var(--muted-foreground)]">
+                      {t(
+                        "Pass at least one knowledge node gate exam to generate personalized study notes.",
+                      )}
+                    </p>
+                  ) : (
+                    <div className="space-y-4">
+                      {tutorNotes?.map((entry) => (
+                        <TutorNoteCard
+                          key={entry.kp_id}
+                          entry={entry}
+                          busy={generatingNoteKpId === entry.kp_id}
+                          onGenerate={(kpId, force) =>
+                            void handleGenerateNote(kpId, force)
+                          }
+                        />
+                      ))}
+                    </div>
+                  )}
+                </div>
               ) : board ? (
                 <LearningBoard
                   pathId={pathId}

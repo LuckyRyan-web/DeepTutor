@@ -85,6 +85,10 @@ class KnowledgePoint(BaseModel):
     name: str
     type: KnowledgeType
     module_id: str
+    # One-line mechanism brief used by the Socratic private tutor & independent examiner.
+    brief: str = ""
+    # Distinguishes conceptual understanding ("concept") from tangible artifact production ("skill").
+    skill_kind: Literal["concept", "skill"] = "concept"
     # Required objectives, not a presentation order. Empty on legacy paths.
     prerequisite_ids: list[str] = Field(default_factory=list)
     # Selected non-goal sources that justify this objective. They are curriculum
@@ -569,6 +573,38 @@ class TopicSource(BaseModel):
     created_at: float = Field(default_factory=time.time)
 
 
+class TutorConfig(BaseModel):
+    """Path-level configuration for Socratic private tutor mode."""
+
+    model_config = ConfigDict(extra="ignore")
+
+    gate_threshold: int = Field(default=80, ge=60, le=95)
+    dim_floor: int = Field(default=60, ge=40, le=80)
+    persona: Literal["warm", "strict", "peer", "defense"] = "warm"
+    grader_llm: dict[str, Any] | None = None
+    verify_llm: dict[str, Any] | None = None
+    strict_dag_unlock: bool = True
+    web_search_enabled: bool = False
+    learner_prefs: str = ""
+
+
+class TutorNodeState(BaseModel):
+    """Per-knowledge-point private tutor progression and four-dimensional gate state."""
+
+    model_config = ConfigDict(extra="ignore")
+
+    turns: int = 0
+    attempts: int = 0
+    passed: bool = False
+    passed_at_turn: int | None = None
+    latest_score: int | None = None
+    latest_dims: dict[str, int] = Field(default_factory=dict)
+    active_gaps: list[str] = Field(default_factory=list)
+    diag_area: Literal["gap", "known", "unknown"] = "unknown"
+    summary: dict[str, Any] | None = None
+    last_move: str = ""
+
+
 class TopicMetadata(BaseModel):
     """Product-level identity around the deterministic learning aggregate."""
 
@@ -579,6 +615,7 @@ class TopicMetadata(BaseModel):
     description: str = ""
     emoji: str = "🧭"
     map_seed: int = 0
+    pedagogy_mode: Literal["standard", "socratic_tutor"] = "standard"
     status: Literal["active", "archived"] = "active"
     created_at: float = Field(default_factory=time.time)
     updated_at: float = Field(default_factory=time.time)
@@ -796,6 +833,10 @@ class LearningProgress(BaseModel):
     feynman_explanations: dict[str, str] = Field(default_factory=dict)
     stage_failure_counts: dict[str, int] = Field(default_factory=dict)
     stage_failure_notes: dict[str, str] = Field(default_factory=dict)
+    pedagogy_mode: Literal["standard", "socratic_tutor"] = "standard"
+    tutor_config: TutorConfig = Field(default_factory=TutorConfig)
+    tutor_nodes: dict[str, TutorNodeState] = Field(default_factory=dict)
+    focused_kp_id: str = ""
     version: int = 0
     created_at: float = Field(default_factory=time.time)
     updated_at: float = Field(default_factory=time.time)
@@ -808,6 +849,8 @@ __all__ = [
     "LearningStage",
     "KnowledgePoint",
     "LearningModule",
+    "TutorConfig",
+    "TutorNodeState",
     "DiagnosticResult",
     "QuizAttempt",
     "RetryAttempt",

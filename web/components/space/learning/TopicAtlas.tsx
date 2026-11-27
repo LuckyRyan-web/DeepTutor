@@ -8,9 +8,10 @@ import {
   LearningSkeleton,
 } from '@/components/learning/LearningShell'
 
+import { scopedUrl } from '@/lib/workspace-scope'
 import Link from 'next/link'
 import { useTranslation } from 'react-i18next'
-import { ArrowRight, Compass, Plus, Sparkles } from 'lucide-react'
+import { ArrowRight, Compass, GitMerge, Plus, Sparkles } from 'lucide-react'
 
 import type { MasteryTopic } from '@/lib/learning-api'
 import {
@@ -39,6 +40,7 @@ export function TopicAtlas({
 }) {
   const { t } = useTranslation()
   const activeTopics = topics.filter(topic => topic.metadata.status === 'active')
+  const hasSocraticTopics = topics.some(topic => topic.pedagogy_mode === 'socratic_tutor')
   const dueCount = activeTopics.reduce(
     (count, topic) => count + topic.reviews.filter(review => review.due).length,
     0
@@ -54,14 +56,25 @@ export function TopicAtlas({
         "Work through each topic's knowledge points, then pick up any session where you left off."
       )}
       action={
-        <button
-          type="button"
-          onClick={event => onCreate(event.currentTarget)}
-          className="inline-flex h-9 shrink-0 items-center justify-center gap-2 rounded-xl bg-[var(--primary)] px-5 text-sm font-medium text-[var(--primary-foreground)]  transition hover:opacity-90 focus:outline-none focus-visible:ring-2 focus-visible:ring-[var(--ring)] focus-visible:ring-offset-2"
-        >
-          <Plus className="h-4 w-4" />
-          {t('New topic')}
-        </button>
+        <div className="flex flex-wrap items-center gap-2">
+          {hasSocraticTopics && (
+            <Link
+              href={scopedUrl('/learning/mastery/review')}
+              className="inline-flex h-9 shrink-0 items-center justify-center gap-1.5 rounded-xl border border-[var(--border)] bg-[var(--card)] px-3.5 text-sm font-medium text-[var(--foreground)] transition hover:bg-[var(--accent)]"
+            >
+              <GitMerge className="h-4 w-4 text-[var(--primary)]" />
+              {t('Review & Archive')}
+            </Link>
+          )}
+          <button
+            type="button"
+            onClick={event => onCreate(event.currentTarget)}
+            className="inline-flex h-9 shrink-0 items-center justify-center gap-2 rounded-xl bg-[var(--primary)] px-5 text-sm font-medium text-[var(--primary-foreground)]  transition hover:opacity-90 focus:outline-none focus-visible:ring-2 focus-visible:ring-[var(--ring)] focus-visible:ring-offset-2"
+          >
+            <Plus className="h-4 w-4" />
+            {t('New topic')}
+          </button>
+        </div>
       }
     >
       {dueCount > 0 && (

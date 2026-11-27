@@ -19,13 +19,14 @@
  * one. The action is now the screen itself.
  */
 
-import { useCallback, useRef } from "react";
+import { useCallback, useRef, useState } from "react";
 import { COMMAND_CONFIRMATION_FAILED } from "@/features/chat/transport/command-delivery";
 import { useTranslation } from "react-i18next";
 
 import StandaloneComposer, {
   type StandaloneComposerSubmission,
 } from "@/components/chat/home/StandaloneComposer";
+import { TutorCommandPalette } from "@/components/space/learning/TutorCommandPalette";
 import { MASTERY_CAPABILITY_VALUE } from "@/features/capabilities/presentation";
 import { useChatStateAdapter } from "@/features/chat/ChatStateAdapter";
 import { useChatWorkspaces } from "@/hooks/useChatWorkspaces";
@@ -36,13 +37,22 @@ import {
   hasPendingAskUser,
   REPLY_SENT_AS_NEW_MESSAGE,
 } from "@/lib/ask-user-state";
+import type { PedagogyMode } from "@/lib/learning-api";
 import { notify } from "@/lib/notifications";
+import {
+  parseTutorCommand,
+  type TutorCommandDef,
+  wantsFormalExam,
+} from "@/lib/tutor-commands";
 
 export function MasteryComposer({
   placeholder,
   askHint,
   disabled,
   prefillInputRef,
+  pedagogyMode,
+  onTriggerFormalExam,
+  onOpenKnowledgeMap,
 }: {
   placeholder: string;
   /** A question the tutor suggests asking here; Tab takes it. "" for none. */
@@ -51,7 +61,12 @@ export function MasteryComposer({
   disabled?: boolean;
   /** Lets the screen drop a handed-off opening line into the textarea. */
   prefillInputRef?: React.MutableRefObject<((text: string) => void) | null>;
+  pedagogyMode?: PedagogyMode;
+  onTriggerFormalExam?: () => void;
+  onOpenKnowledgeMap?: () => void;
 }) {
+  const isSocratic = pedagogyMode === "socratic_tutor";
+  const [draftText, setDraftText] = useState("");
   const {
     state,
     sendMessage,
@@ -126,13 +141,56 @@ export function MasteryComposer({
         });
         return;
       }
+      if (isSocratic) {
+        const trimmed = submission.content.trim();
+        const parsed = parseTutorCommand(trimmed);
+        if (parsed?.cmd.id === "roadmap") {
+          onOpenKnowledgeMap?.();
+          return;
+        }
+        if (wantsFormalExam(trimmed)) {
+          onTriggerFormalExam?.();
+          return;
+        }
+      }
       sendAsNewMessage();
     },
-    [awaitingUserReply, disabled, sendMessage, submitUserReply, replyInputRef, t],
+    [
+      awaitingUserReply,
+      disabled,
+      isSocratic,
+      onOpenKnowledgeMap,
+      onTriggerFormalExam,
+      replyInputRef,
+      sendMessage,
+      submitUserReply,
+      t,
+    ],
+  );
+
+  const handleSelectTutorCommand = useCallback(
+    (cmd: TutorCommandDef) => {
+      if (cmd.id === "roadmap") {
+        onOpenKnowledgeMap?.();
+        return;
+      }
+      replyInputRef.current?.(cmd.argKey ? `/${cmd.id} ` : `/${cmd.id}`);
+    },
+    [onOpenKnowledgeMap, replyInputRef],
   );
 
   return (
-    <StandaloneComposer
+    <>
+      {isSocratic && (
+        <div className="mx-auto w-full max-w-[900px] px-4 pt-1 sm:px-7">
+          <TutorCommandPalette
+            inputText={draftText}
+            disabled={disabled}
+            onSelectCommand={handleSelectTutorCommand}
+          />
+        </div>
+      )}
+      <StandaloneComposer
       showCapabilityChip={false}
       hasMessages={state.messages.length > 0}
       isStreaming={state.isStreaming}
@@ -154,10 +212,12 @@ export function MasteryComposer({
       inputPlaceholder={askHint || placeholder}
       inputPlaceholderCompletion={askHint}
       prefillInputRef={replyInputRef}
+      onInputTextChange={isSocratic ? setDraftText : undefined}
       // A tutoring transcript fills a window faster than a chat one — a topic's
       // materials, the map, and the whole history of questions all ride along —
       // so the reading belongs here at least as much as on the chat page.
       contextBudget={contextBudget}
     />
+    </>
   );
 }

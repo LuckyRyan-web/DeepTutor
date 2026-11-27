@@ -228,3 +228,26 @@
     display: none;
   }
 }
+
+/* Force light print palette for printable Private Tutor notes even in dark theme */
+@media print {
+  .tutor-no-print {
+    display: none !important;
+  }
+  .tutor-printable-notes {
+    --background: #ffffff !important;
+    --foreground: #111827 !important;
+    --card: #ffffff !important;
+    --card-foreground: #111827 !important;
+    --secondary: #f9fafb !important;
+    --muted: #f3f4f6 !important;
+    --muted-foreground: #4b5563 !important;
+    --border: #d1d5db !important;
+    --primary: #2563eb !important;
+    background: #ffffff !important;
+    color: #111827 !important;
+  }
+  .tutor-printable-notes svg {
+    color: #111827 !important;
+  }
+}

@@ -25,6 +25,11 @@ class TestDefaultReasoningEffortFor:
             ("gemini-3.6-flash", "minimal"),
             ("gemini-3.6-flash-latest", "minimal"),
             ("models/gemini-3.6-flash", "minimal"),
+            ("gemini-4-argon", "low"),
+            ("gemini-4-carbon", "low"),
+            ("gemini-4-hydrogen", "low"),
+            ("gemini-4-neon", "low"),
+            ("models/gemini-4-neon", "low"),
         ],
     )
     def test_gemini_thinking_models_default(self, model: str, expected: str) -> None:
@@ -118,6 +123,14 @@ def test_an_explicitly_requested_off_is_narrowed_like_an_inferred_one() -> None:
 
     assert effort("gemini-3-pro") == "minimal"
     assert effort("gemini-2.5-pro") == "minimal"
+    assert effort("gemini-4-neon") == "low"
+    assert effort("gemini-4-carbon") == "low"
+    assert (
+        build_openai_compatible_reasoning_kwargs(
+            spec=None, binding="gemini", model="gemini-4-neon", reasoning_effort="minimal"
+        ).get("reasoning_effort")
+        == "low"
+    )
     # A sibling that does accept "none" keeps it, and so does everyone else.
     assert effort("gemini-2.5-flash") == "none"
     assert thinking_off_effort_for("openai", "gpt-4o") == "none"
@@ -142,3 +155,33 @@ def test_qwen_thinking_models_keep_native_controls(binding, effort, enabled) -> 
     assert build_openai_compatible_reasoning_kwargs(
         spec=None, binding=binding, model="qwen3-235b-a22b", reasoning_effort=effort
     ) == {"extra_body": {"enable_thinking": enabled}}
+
+
+def test_gemini_4_context_windows_and_supported_efforts() -> None:
+    from deeptutor.services.llm.context_window import known_context_window
+    from deeptutor.services.model_selection.reasoning import supported_reasoning_efforts
+
+    for model_id in (
+        "gemini-4-argon",
+        "gemini-4-carbon",
+        "gemini-4-hydrogen",
+        "gemini-4-neon",
+        "google/gemini-4-neon",
+        "models/gemini-4-carbon",
+    ):
+        assert known_context_window(model_id) == 1_048_576, model_id
+
+    assert supported_reasoning_efforts("gemini", "gemini-4-argon") == ["low", "medium", "high"]
+    assert supported_reasoning_efforts("gemini", "gemini-4-carbon") == ["low", "medium", "high"]
+    assert supported_reasoning_efforts("gemini", "gemini-4-hydrogen") == [
+        "low",
+        "medium",
+        "high",
+        "xhigh",
+    ]
+    assert supported_reasoning_efforts("gemini", "gemini-4-neon") == [
+        "low",
+        "medium",
+        "high",
+        "xhigh",
+    ]

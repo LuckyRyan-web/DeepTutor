@@ -67,17 +67,48 @@ export async function initModules(bookId: string, modules: ModuleInit[]) {
 
 export type ObjectiveStatus = "new" | "learning" | "mastered";
 
+export type PedagogyMode = "standard" | "socratic_tutor";
+export type TutorPersonaId = "warm" | "strict" | "peer" | "defense";
+
+export interface TutorConfig {
+  gate_threshold: number;
+  dim_floor: number;
+  persona: TutorPersonaId;
+  grader_llm?: Record<string, unknown> | null;
+  verify_llm?: Record<string, unknown> | null;
+  strict_dag_unlock: boolean;
+  web_search_enabled: boolean;
+  learner_prefs: string;
+}
+
+export interface TutorNodeState {
+  turns: number;
+  attempts: number;
+  passed: boolean;
+  passed_at_turn: number | null;
+  latest_score: number | null;
+  latest_dims: Record<string, number>;
+  active_gaps: string[];
+  diag_area: "gap" | "known" | "unknown";
+  summary: Record<string, unknown> | null;
+  last_move: string;
+}
+
 export interface MapKnowledgePoint {
   id: string;
   name: string;
   type: string;
+  brief?: string;
+  skill_kind?: "concept" | "skill";
   prerequisite_ids: string[];
   topic_source_ids: string[];
   status: ObjectiveStatus;
+  unlocked?: boolean;
   mastery: number;
   mastery_source: "system" | "learner" | "";
   override_note: string;
   deferred?: boolean;
+  tutor_state?: TutorNodeState | null;
 }
 
 export interface MapModule {
@@ -98,6 +129,9 @@ export interface MapModule {
 export interface MasteryMap {
   /** What to call this path — see policy.path_display_name. */
   name: string;
+  pedagogy_mode?: PedagogyMode;
+  focused_kp_id?: string;
+  tutor_config?: TutorConfig;
   counts: { mastered: number; learning: number; new: number; total: number };
   due_reviews: number;
   complete: boolean;
@@ -457,6 +491,7 @@ export interface TopicMetadata {
   description: string;
   emoji: string;
   map_seed: number;
+  pedagogy_mode?: PedagogyMode;
   status: "active" | "archived";
   created_at: number;
   updated_at: number;
@@ -510,6 +545,9 @@ export interface ReviewStrategyInput {
 export interface MasteryTopic extends LearningOrigin {
   path_id: string;
   name: string;
+  pedagogy_mode?: PedagogyMode;
+  tutor_config?: TutorConfig;
+  focused_kp_id?: string;
   metadata: TopicMetadata;
   sources: TopicSource[];
   path_revision: number;
@@ -570,6 +608,8 @@ export interface CreateTopicInput extends Omit<GenerateTopicInput, "name"> {
   name?: string;
   description?: string;
   emoji?: string;
+  pedagogy_mode?: PedagogyMode;
+  tutor_config?: Partial<TutorConfig>;
   /** Empty when the outline is to be designed in the goal's first session. */
   modules: ModuleInit[];
 }

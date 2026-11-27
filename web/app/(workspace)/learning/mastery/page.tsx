@@ -82,10 +82,12 @@ function MasteryPathRoute() {
             // reading their materials rather than waiting to be prompted.
             // The button they pressed is the request; the conversation opens
             // by sending it rather than by asking them to phrase it again.
-            setPendingPrompt(
-              masteryOpeningMessage("outline", t),
-              MASTERY_OPENING_SCOPE,
-            );
+            if (topic.pedagogy_mode !== "socratic_tutor") {
+              setPendingPrompt(
+                masteryOpeningMessage("outline", t),
+                MASTERY_OPENING_SCOPE,
+              );
+            }
             setPendingLLMSelection(
               `mastery.outline.${topic.path_id}`,
               selection,

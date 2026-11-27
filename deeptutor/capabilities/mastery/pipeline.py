@@ -51,6 +51,27 @@ class MasteryPromptAssembler(LoopPromptAssembler):
 
     def foundation_blocks(self, context: UnifiedContext) -> list[PromptBlock]:
         kind = normalize_mode(context.metadata.get("mastery_session_mode"))
+        if context.metadata.get("mastery_pedagogy_mode") == "socratic_tutor" and kind == "study":
+            from deeptutor.learning.tutor_prompts import compose_teach_system_blocks, tutor_prompt
+
+            tutor_cfg = context.metadata.get("mastery_tutor_config") or {}
+            lang = getattr(self, "language", "zh") or context.language or "zh"
+            general, persona_block, runtime_policy = compose_teach_system_blocks(
+                persona=str(tutor_cfg.get("persona") or "warm"),
+                learner_prefs=str(tutor_cfg.get("learner_prefs") or ""),
+                language=lang,
+            )
+            blocks = [
+                PromptBlock("mastery_tutor", general),
+                PromptBlock("mastery_session_mode", self._t(f"session.{kind}")),
+                PromptBlock("runtime_context", self._runtime_context_block()),
+                PromptBlock("runtime_policy", runtime_policy),
+                PromptBlock("mastery_loop", tutor_prompt("loop.system", lang)),
+            ]
+            if persona_block:
+                blocks.append(PromptBlock("tutor_persona", persona_block))
+            return blocks
+
         return [
             PromptBlock("mastery_tutor", self._t("general")),
             PromptBlock("mastery_session_mode", self._t(f"session.{kind}")),
@@ -329,7 +350,12 @@ class MasteryLoopPipeline(AgenticLoopPipeline):
         from deeptutor.services.workspace.knowledge import learning_source_access
 
         path_id = str(context.metadata.get("mastery_path_id") or "")
-        topic = await asyncio.to_thread(LearningStore().get_topic, path_id) if path_id else None
+        store = LearningStore()
+        progress = await asyncio.to_thread(store.load, path_id) if path_id else None
+        if progress is not None:
+            context.metadata["mastery_pedagogy_mode"] = progress.pedagogy_mode
+            context.metadata["mastery_tutor_config"] = progress.tutor_config.model_dump(mode="json")
+        topic = await asyncio.to_thread(store.get_topic, path_id, progress=progress) if path_id else None
         refs = []
         for source in topic.sources if topic else []:
             if source.kind.value == "knowledge_base":

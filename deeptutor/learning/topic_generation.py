@@ -429,12 +429,15 @@ def materialize_modules(
                 reserved_objectives.add(objective_id)
             else:
                 objective_id = _new_entity_id(f"{module_id}_kp", reserved_objectives)
+            raw_skill_kind = str(raw_kp.get("skill_kind") or "concept").strip().lower()
             knowledge_points.append(
                 KnowledgePoint(
                     id=objective_id,
                     name=name,
                     type=KnowledgeType(kp_type),
                     module_id=module_id,
+                    brief=str(raw_kp.get("brief") or "").strip()[:400],
+                    skill_kind="skill" if raw_skill_kind == "skill" else "concept",
                 )
             )
         if knowledge_points:

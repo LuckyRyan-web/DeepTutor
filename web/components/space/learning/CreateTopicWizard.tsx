@@ -26,7 +26,9 @@ import {
   createMasteryTopic,
   type CreateTopicInput,
   type MasteryTopic,
+  type PedagogyMode,
   type TopicSourceInput,
+  type TutorPersonaId,
 } from "@/lib/learning-api";
 
 import { GoalStep, SourcesStep } from "./TopicWizardSteps";
@@ -74,6 +76,13 @@ export function CreateTopicWizard({
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [llm, setLlm] = useState<LLMSelection | null>(null);
+  const [pedagogyMode, setPedagogyMode] = useState<PedagogyMode>("standard");
+  const [gateThreshold, setGateThreshold] = useState<number>(80);
+  const [dimFloor, setDimFloor] = useState<number>(60);
+  const [strictDagUnlock, setStrictDagUnlock] = useState<boolean>(true);
+  const [persona, setPersona] = useState<TutorPersonaId>("warm");
+  const [graderLlm, setGraderLlm] = useState<LLMSelection | null>(null);
+  const [verifyLlm, setVerifyLlm] = useState<LLMSelection | null>(null);
   const {
     options,
     activeDefault,
@@ -107,6 +116,23 @@ export function CreateTopicWizard({
         goal: goal.trim(),
         emoji,
         sources,
+        pedagogy_mode: pedagogyMode,
+        ...(pedagogyMode === "socratic_tutor"
+          ? {
+              tutor_config: {
+                gate_threshold: gateThreshold,
+                dim_floor: Math.min(dimFloor, gateThreshold),
+                strict_dag_unlock: strictDagUnlock,
+                persona,
+                grader_llm: graderLlm
+                  ? (graderLlm as unknown as Record<string, unknown>)
+                  : null,
+                verify_llm: verifyLlm
+                  ? (verifyLlm as unknown as Record<string, unknown>)
+                  : null,
+              },
+            }
+          : {}),
         // No outline yet: the first session designs it with the tutor.
         modules: [],
       };
@@ -198,12 +224,150 @@ export function CreateTopicWizard({
 
         <div className="min-h-0 flex-1 overflow-y-auto px-5 py-6 sm:px-7">
           {step === 1 && (
-            <GoalStep
-              goal={goal}
-              emoji={emoji}
-              onGoal={setGoal}
-              onEmoji={setEmoji}
-            />
+            <>
+              <GoalStep
+                goal={goal}
+                emoji={emoji}
+                onGoal={setGoal}
+                onEmoji={setEmoji}
+              />
+              <div className="mx-auto mt-6 max-w-xl rounded-xl border border-[var(--border)] bg-[var(--background)] p-4">
+                <div className="text-xs font-medium text-[var(--foreground)]">
+                  {t("Pedagogy mode")}
+                </div>
+                <div className="mt-2.5 grid gap-2 sm:grid-cols-2">
+                  <button
+                    type="button"
+                    onClick={() => setPedagogyMode("standard")}
+                    aria-pressed={pedagogyMode === "standard"}
+                    className={`rounded-xl border p-3 text-left transition ${
+                      pedagogyMode === "standard"
+                        ? "border-[var(--primary)] bg-[var(--primary)]/[0.06]"
+                        : "border-[var(--border)] hover:bg-[var(--accent)]"
+                    }`}
+                  >
+                    <div className="text-xs font-semibold text-[var(--foreground)]">
+                      {t("Standard Guided Learning")}
+                    </div>
+                    <div className="mt-1 text-[11px] leading-4 text-[var(--muted-foreground)]">
+                      {t("Flexible practice cards and qualitative Feynman checks")}
+                    </div>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setPedagogyMode("socratic_tutor")}
+                    aria-pressed={pedagogyMode === "socratic_tutor"}
+                    className={`rounded-xl border p-3 text-left transition ${
+                      pedagogyMode === "socratic_tutor"
+                        ? "border-[var(--primary)] bg-[var(--primary)]/[0.06]"
+                        : "border-[var(--border)] hover:bg-[var(--accent)]"
+                    }`}
+                  >
+                    <div className="text-xs font-semibold text-[var(--foreground)]">
+                      {t("Private Tutor Gate Mode")}
+                    </div>
+                    <div className="mt-1 text-[11px] leading-4 text-[var(--muted-foreground)]">
+                      {t("1-on-1 Socratic Q&A + independent 3-question exam + 4-dim gate")}
+                    </div>
+                  </button>
+                </div>
+
+                {pedagogyMode === "socratic_tutor" && (
+                  <div className="mt-4 space-y-3 border-t border-[var(--border)] pt-3">
+                    <div className="grid gap-3 sm:grid-cols-3">
+                      <label className="block text-xs text-[var(--foreground)]">
+                        <span className="font-medium">{t("Gate pass threshold")}</span>
+                        <input
+                          type="number"
+                          min={60}
+                          max={95}
+                          value={gateThreshold}
+                          onChange={(e) =>
+                            setGateThreshold(
+                              Math.max(60, Math.min(95, Number(e.target.value) || 80)),
+                            )
+                          }
+                          className="mt-1 w-full rounded-lg border border-[var(--input)] bg-[var(--card)] px-3 py-1.5 text-xs outline-none focus:border-[var(--ring)]"
+                        />
+                      </label>
+                      <label className="block text-xs text-[var(--foreground)]">
+                        <span className="font-medium">{t("Dimension floor")}</span>
+                        <input
+                          type="number"
+                          min={40}
+                          max={90}
+                          value={dimFloor}
+                          onChange={(e) =>
+                            setDimFloor(
+                              Math.max(40, Math.min(90, Number(e.target.value) || 60)),
+                            )
+                          }
+                          className="mt-1 w-full rounded-lg border border-[var(--input)] bg-[var(--card)] px-3 py-1.5 text-xs outline-none focus:border-[var(--ring)]"
+                        />
+                      </label>
+                      <label className="block text-xs text-[var(--foreground)]">
+                        <span className="font-medium">{t("Tutor persona")}</span>
+                        <select
+                          value={persona}
+                          onChange={(e) => setPersona(e.target.value as TutorPersonaId)}
+                          className="mt-1 w-full rounded-lg border border-[var(--input)] bg-[var(--card)] px-3 py-1.5 text-xs outline-none focus:border-[var(--ring)]"
+                        >
+                          <option value="warm">{t("Warm Tutor")}</option>
+                          <option value="strict">{t("Strict Coach")}</option>
+                          <option value="peer">{t("Study Peer")}</option>
+                          <option value="defense">{t("Defense Examiner")}</option>
+                        </select>
+                      </label>
+                    </div>
+                    <label className="inline-flex cursor-pointer items-center gap-2 text-xs text-[var(--foreground)]">
+                      <input
+                        type="checkbox"
+                        checked={strictDagUnlock}
+                        onChange={(e) => setStrictDagUnlock(e.target.checked)}
+                        className="h-3.5 w-3.5 accent-[var(--primary)]"
+                      />
+                      {t("Strict prerequisite DAG unlocking")}
+                    </label>
+                    <div className="grid gap-3 sm:grid-cols-2">
+                      <div>
+                        <div className="mb-1 text-xs font-medium text-[var(--foreground)]">
+                          {t("Independent examiner model (optional)")}
+                        </div>
+                        <ModelSelector
+                          options={options}
+                          activeDefault={activeDefault}
+                          value={graderLlm}
+                          loading={llmLoading}
+                          error={llmError}
+                          onChange={setGraderLlm}
+                          onRefresh={() => void refresh({ force: true })}
+                          allowSystemDefault
+                          pinned
+                          placement="top"
+                        />
+                      </div>
+                      <div>
+                        <div className="mb-1 text-xs font-medium text-[var(--foreground)]">
+                          {t("Fact-check verifier model (optional)")}
+                        </div>
+                        <ModelSelector
+                          options={options}
+                          activeDefault={activeDefault}
+                          value={verifyLlm}
+                          loading={llmLoading}
+                          error={llmError}
+                          onChange={setVerifyLlm}
+                          onRefresh={() => void refresh({ force: true })}
+                          allowSystemDefault
+                          pinned
+                          placement="top"
+                        />
+                      </div>
+                    </div>
+                  </div>
+                )}
+              </div>
+            </>
           )}
           {step === 2 && (
             <SourcesStep

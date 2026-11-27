@@ -390,14 +390,15 @@ class LearningTransaction:
         self._conn.execute(
             """
             INSERT INTO mastery_topic_meta (
-                path_id, goal, description, emoji, map_seed, status,
+                path_id, goal, description, emoji, map_seed, pedagogy_mode, status,
                 created_at, updated_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT(path_id) DO UPDATE SET
                 goal = excluded.goal,
                 description = excluded.description,
                 emoji = excluded.emoji,
                 map_seed = excluded.map_seed,
+                pedagogy_mode = excluded.pedagogy_mode,
                 status = excluded.status,
                 updated_at = excluded.updated_at
             """,
@@ -407,6 +408,7 @@ class LearningTransaction:
                 metadata.description,
                 metadata.emoji,
                 int(metadata.map_seed),
+                metadata.pedagogy_mode,
                 metadata.status,
                 metadata.created_at,
                 now,
@@ -467,6 +469,7 @@ class LearningTransaction:
             )
             for row in rows
         ]
+
 
 
 class LearningStore:
@@ -671,8 +674,106 @@ class LearningStore:
                     );
                     CREATE INDEX IF NOT EXISTS idx_mastery_review_strategies_created
                         ON mastery_review_strategies(created_at DESC);
+
+                    CREATE TABLE IF NOT EXISTS mastery_tutor_exams (
+                        exam_id TEXT PRIMARY KEY,
+                        path_id TEXT NOT NULL REFERENCES mastery_paths(path_id) ON DELETE CASCADE,
+                        kp_id TEXT NOT NULL,
+                        session_id TEXT NOT NULL DEFAULT '',
+                        status TEXT NOT NULL DEFAULT 'open',
+                        questions_json TEXT NOT NULL DEFAULT '[]',
+                        answers_json TEXT NOT NULL DEFAULT '[]',
+                        attachments_json TEXT NOT NULL DEFAULT '[]',
+                        dims_json TEXT NOT NULL DEFAULT '{}',
+                        score INTEGER,
+                        passed INTEGER,
+                        gaps_json TEXT NOT NULL DEFAULT '[]',
+                        strengths_json TEXT NOT NULL DEFAULT '[]',
+                        evidence TEXT NOT NULL DEFAULT '',
+                        weakest_json TEXT NOT NULL DEFAULT '{}',
+                        reason TEXT NOT NULL DEFAULT '',
+                        judge_label TEXT NOT NULL DEFAULT '',
+                        consumed_by_tutor INTEGER NOT NULL DEFAULT 0,
+                        created_at REAL NOT NULL,
+                        graded_at REAL
+                    );
+                    CREATE INDEX IF NOT EXISTS idx_tutor_exams_path_kp
+                        ON mastery_tutor_exams(path_id, kp_id, created_at DESC);
+
+                    CREATE TABLE IF NOT EXISTS mastery_tutor_diagnoses (
+                        diag_id TEXT PRIMARY KEY,
+                        path_id TEXT NOT NULL REFERENCES mastery_paths(path_id) ON DELETE CASCADE,
+                        status TEXT NOT NULL DEFAULT 'diagnosing',
+                        rounds_json TEXT NOT NULL DEFAULT '[]',
+                        pending_ask_json TEXT NOT NULL DEFAULT '[]',
+                        profile_json TEXT NOT NULL DEFAULT '{}',
+                        created_at REAL NOT NULL,
+                        updated_at REAL NOT NULL
+                    );
+                    CREATE INDEX IF NOT EXISTS idx_tutor_diagnoses_path
+                        ON mastery_tutor_diagnoses(path_id, updated_at DESC);
+
+                    CREATE TABLE IF NOT EXISTS mastery_tutor_notes (
+                        path_id TEXT NOT NULL REFERENCES mastery_paths(path_id) ON DELETE CASCADE,
+                        kp_id TEXT NOT NULL,
+                        note_json TEXT NOT NULL,
+                        created_at REAL NOT NULL,
+                        updated_at REAL NOT NULL,
+                        PRIMARY KEY(path_id, kp_id)
+                    );
+
+                    CREATE TABLE IF NOT EXISTS mastery_tutor_verifications (
+                        verification_id TEXT PRIMARY KEY,
+                        path_id TEXT NOT NULL REFERENCES mastery_paths(path_id) ON DELETE CASCADE,
+                        session_id TEXT NOT NULL DEFAULT '',
+                        message_key TEXT NOT NULL,
+                        result_json TEXT NOT NULL,
+                        created_at REAL NOT NULL,
+                        UNIQUE(path_id, session_id, message_key)
+                    );
+                    CREATE INDEX IF NOT EXISTS idx_tutor_verifications_session
+                        ON mastery_tutor_verifications(path_id, session_id);
+
+                    CREATE TABLE IF NOT EXISTS mastery_cross_reviews (
+                        cross_id TEXT PRIMARY KEY,
+                        kp_refs_json TEXT NOT NULL,
+                        question TEXT NOT NULL,
+                        bridge_hint TEXT NOT NULL DEFAULT '',
+                        answer TEXT NOT NULL DEFAULT '',
+                        result_json TEXT NOT NULL DEFAULT '{}',
+                        status TEXT NOT NULL DEFAULT 'open',
+                        created_at REAL NOT NULL,
+                        graded_at REAL
+                    );
+                    CREATE INDEX IF NOT EXISTS idx_tutor_cross_status
+                        ON mastery_cross_reviews(status, created_at DESC);
+
+                    CREATE TABLE IF NOT EXISTS mastery_learner_archive (
+                        id INTEGER PRIMARY KEY AUTOINCREMENT,
+                        type TEXT NOT NULL,
+                        note TEXT NOT NULL,
+                        evidence TEXT NOT NULL DEFAULT '',
+                        path_id TEXT REFERENCES mastery_paths(path_id) ON DELETE SET NULL,
+                        kp_id TEXT NOT NULL DEFAULT '',
+                        resolved INTEGER NOT NULL DEFAULT 0,
+                        disabled INTEGER NOT NULL DEFAULT 0,
+                        origin_note TEXT,
+                        checked_at REAL,
+                        created_at REAL NOT NULL,
+                        updated_at REAL NOT NULL
+                    );
+                    CREATE INDEX IF NOT EXISTS idx_learner_archive_path_kp
+                        ON mastery_learner_archive(path_id, kp_id);
                     """
                 )
+                meta_cols = {
+                    str(row["name"])
+                    for row in conn.execute("PRAGMA table_info(mastery_topic_meta)")
+                }
+                if "pedagogy_mode" not in meta_cols:
+                    conn.execute(
+                        "ALTER TABLE mastery_topic_meta ADD COLUMN pedagogy_mode TEXT NOT NULL DEFAULT 'standard'"
+                    )
                 self._converge_single_membership(conn)
                 # V2 metadata is a persisted part of every topic, not a
                 # runtime-only fallback. Existing V1 paths receive neutral,
@@ -1725,16 +1826,20 @@ class LearningStore:
             metadata = TopicMetadata(
                 path_id=path_id,
                 map_seed=self._default_map_seed(path_id),
+                pedagogy_mode=progress.pedagogy_mode,
                 created_at=progress.created_at,
                 updated_at=progress.updated_at,
             )
         else:
+            raw_mode = meta_row["pedagogy_mode"] if "pedagogy_mode" in meta_row.keys() else "standard"
+            mode_val = raw_mode if raw_mode in {"standard", "socratic_tutor"} else progress.pedagogy_mode
             metadata = TopicMetadata(
                 path_id=path_id,
                 goal=meta_row["goal"] or "",
                 description=meta_row["description"] or "",
                 emoji=meta_row["emoji"] or "🧭",
                 map_seed=int(meta_row["map_seed"] or self._default_map_seed(path_id)),
+                pedagogy_mode=mode_val,
                 status=meta_row["status"] or "active",
                 created_at=float(meta_row["created_at"]),
                 updated_at=float(meta_row["updated_at"]),
@@ -2272,6 +2377,639 @@ class LearningStore:
             )
             for row in rows
         ]
+
+    # ---- Private Tutor persistence (exams, diagnoses, notes, verify, cross, archive) ----
+
+    @staticmethod
+    def _tutor_exam_from_row(row: sqlite3.Row | None) -> dict[str, Any] | None:
+        if row is None:
+            return None
+        return {
+            "exam_id": str(row["exam_id"]),
+            "path_id": str(row["path_id"]),
+            "kp_id": str(row["kp_id"]),
+            "session_id": str(row["session_id"] or ""),
+            "status": str(row["status"]),
+            "questions": json.loads(row["questions_json"] or "[]"),
+            "answers": json.loads(row["answers_json"] or "[]"),
+            "attachments": json.loads(row["attachments_json"] or "[]"),
+            "dims": json.loads(row["dims_json"] or "{}"),
+            "score": row["score"],
+            "passed": None if row["passed"] is None else bool(row["passed"]),
+            "gaps": json.loads(row["gaps_json"] or "[]"),
+            "strengths": json.loads(row["strengths_json"] or "[]"),
+            "evidence": str(row["evidence"] or ""),
+            "weakest": json.loads(row["weakest_json"] or "{}"),
+            "reason": str(row["reason"] or ""),
+            "judge_label": str(row["judge_label"] or ""),
+            "consumed_by_tutor": bool(row["consumed_by_tutor"]),
+            "created_at": float(row["created_at"]),
+            "graded_at": float(row["graded_at"]) if row["graded_at"] is not None else None,
+        }
+
+    def create_tutor_exam(
+        self,
+        path_id: str,
+        kp_id: str,
+        questions: list[dict[str, Any]],
+        *,
+        session_id: str = "",
+        judge_label: str = "",
+    ) -> dict[str, Any]:
+        path_id = self._validate_id(path_id)
+        exam_id = f"exam_{uuid.uuid4().hex}"
+        now = time.time()
+        with self._connect() as conn:
+            conn.execute(
+                """
+                INSERT INTO mastery_tutor_exams (
+                    exam_id, path_id, kp_id, session_id, status,
+                    questions_json, judge_label, created_at
+                ) VALUES (?, ?, ?, ?, 'open', ?, ?, ?)
+                """,
+                (
+                    exam_id,
+                    path_id,
+                    str(kp_id),
+                    str(session_id or ""),
+                    json.dumps(questions, ensure_ascii=False),
+                    str(judge_label or ""),
+                    now,
+                ),
+            )
+            conn.commit()
+        return self.get_tutor_exam(exam_id)  # type: ignore[return-value]
+
+    def get_tutor_exam(self, exam_id: str) -> dict[str, Any] | None:
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT * FROM mastery_tutor_exams WHERE exam_id = ?",
+                (str(exam_id),),
+            ).fetchone()
+        return self._tutor_exam_from_row(row)
+
+    def get_open_tutor_exam(self, path_id: str, kp_id: str) -> dict[str, Any] | None:
+        path_id = self._validate_id(path_id)
+        with self._connect() as conn:
+            row = conn.execute(
+                """
+                SELECT * FROM mastery_tutor_exams
+                WHERE path_id = ? AND kp_id = ? AND status = 'open'
+                ORDER BY created_at DESC LIMIT 1
+                """,
+                (path_id, str(kp_id)),
+            ).fetchone()
+        return self._tutor_exam_from_row(row)
+
+    def delete_open_tutor_exam(self, path_id: str, exam_id: str) -> bool:
+        path_id = self._validate_id(path_id)
+        with self._connect() as conn:
+            cursor = conn.execute(
+                """
+                DELETE FROM mastery_tutor_exams
+                WHERE path_id = ? AND exam_id = ? AND status = 'open'
+                """,
+                (path_id, str(exam_id)),
+            )
+            conn.commit()
+        return cursor.rowcount > 0
+
+    def get_latest_graded_tutor_exam(self, path_id: str, kp_id: str) -> dict[str, Any] | None:
+        path_id = self._validate_id(path_id)
+        with self._connect() as conn:
+            row = conn.execute(
+                """
+                SELECT * FROM mastery_tutor_exams
+                WHERE path_id = ? AND kp_id = ? AND status = 'graded'
+                ORDER BY graded_at DESC, created_at DESC LIMIT 1
+                """,
+                (path_id, str(kp_id)),
+            ).fetchone()
+        return self._tutor_exam_from_row(row)
+
+    def get_unconsumed_graded_tutor_exam(self, path_id: str, kp_id: str) -> dict[str, Any] | None:
+        path_id = self._validate_id(path_id)
+        with self._connect() as conn:
+            row = conn.execute(
+                """
+                SELECT * FROM mastery_tutor_exams
+                WHERE path_id = ? AND kp_id = ? AND status = 'graded' AND consumed_by_tutor = 0
+                ORDER BY graded_at DESC, created_at DESC LIMIT 1
+                """,
+                (path_id, str(kp_id)),
+            ).fetchone()
+        return self._tutor_exam_from_row(row)
+
+    def update_tutor_exam_grade(
+        self,
+        exam_id: str,
+        *,
+        answers: list[str],
+        attachments: list[dict[str, Any]],
+        dims: dict[str, int],
+        score: int,
+        passed: bool,
+        gaps: list[str],
+        strengths: list[str],
+        evidence: str,
+        weakest: dict[str, Any],
+        reason: str,
+        judge_label: str = "",
+    ) -> dict[str, Any] | None:
+        now = time.time()
+        with self._connect() as conn:
+            conn.execute(
+                """
+                UPDATE mastery_tutor_exams
+                SET status = 'graded',
+                    answers_json = ?,
+                    attachments_json = ?,
+                    dims_json = ?,
+                    score = ?,
+                    passed = ?,
+                    gaps_json = ?,
+                    strengths_json = ?,
+                    evidence = ?,
+                    weakest_json = ?,
+                    reason = ?,
+                    judge_label = CASE WHEN ? != '' THEN ? ELSE judge_label END,
+                    consumed_by_tutor = 0,
+                    graded_at = ?
+                WHERE exam_id = ?
+                """,
+                (
+                    json.dumps(answers, ensure_ascii=False),
+                    json.dumps(attachments, ensure_ascii=False),
+                    json.dumps(dims, ensure_ascii=False),
+                    int(score),
+                    1 if passed else 0,
+                    json.dumps(gaps, ensure_ascii=False),
+                    json.dumps(strengths, ensure_ascii=False),
+                    str(evidence or ""),
+                    json.dumps(weakest, ensure_ascii=False),
+                    str(reason or ""),
+                    str(judge_label or ""),
+                    str(judge_label or ""),
+                    now,
+                    str(exam_id),
+                ),
+            )
+            conn.commit()
+        return self.get_tutor_exam(exam_id)
+
+    def mark_tutor_exam_consumed(self, exam_id: str) -> None:
+        with self._connect() as conn:
+            conn.execute(
+                "UPDATE mastery_tutor_exams SET consumed_by_tutor = 1 WHERE exam_id = ?",
+                (str(exam_id),),
+            )
+            conn.commit()
+
+    def list_tutor_exams(self, path_id: str, *, kp_id: str | None = None) -> list[dict[str, Any]]:
+        path_id = self._validate_id(path_id)
+        with self._connect() as conn:
+            if kp_id:
+                rows = conn.execute(
+                    """
+                    SELECT * FROM mastery_tutor_exams
+                    WHERE path_id = ? AND kp_id = ?
+                    ORDER BY created_at DESC
+                    """,
+                    (path_id, str(kp_id)),
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    """
+                    SELECT * FROM mastery_tutor_exams
+                    WHERE path_id = ?
+                    ORDER BY created_at DESC
+                    """,
+                    (path_id,),
+                ).fetchall()
+        return [item for row in rows if (item := self._tutor_exam_from_row(row)) is not None]
+
+    # ---- Diagnoses ----
+
+    @staticmethod
+    def _tutor_diagnosis_from_row(row: sqlite3.Row | None) -> dict[str, Any] | None:
+        if row is None:
+            return None
+        return {
+            "diag_id": str(row["diag_id"]),
+            "path_id": str(row["path_id"]),
+            "status": str(row["status"]),
+            "rounds": json.loads(row["rounds_json"] or "[]"),
+            "pending_ask": json.loads(row["pending_ask_json"] or "[]"),
+            "profile": json.loads(row["profile_json"] or "{}"),
+            "created_at": float(row["created_at"]),
+            "updated_at": float(row["updated_at"]),
+        }
+
+    def save_tutor_diagnosis(
+        self,
+        path_id: str,
+        *,
+        diag_id: str | None = None,
+        status: str,
+        rounds: list[dict[str, Any]],
+        pending_ask: list[dict[str, Any]],
+        profile: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        path_id = self._validate_id(path_id)
+        now = time.time()
+        target_id = str(diag_id or f"diag_{uuid.uuid4().hex}")
+        with self._connect() as conn:
+            conn.execute(
+                """
+                INSERT INTO mastery_tutor_diagnoses (
+                    diag_id, path_id, status, rounds_json, pending_ask_json,
+                    profile_json, created_at, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(diag_id) DO UPDATE SET
+                    status = excluded.status,
+                    rounds_json = excluded.rounds_json,
+                    pending_ask_json = excluded.pending_ask_json,
+                    profile_json = excluded.profile_json,
+                    updated_at = excluded.updated_at
+                """,
+                (
+                    target_id,
+                    path_id,
+                    status,
+                    json.dumps(rounds, ensure_ascii=False),
+                    json.dumps(pending_ask, ensure_ascii=False),
+                    json.dumps(profile or {}, ensure_ascii=False),
+                    now,
+                    now,
+                ),
+            )
+            conn.commit()
+        return self.get_tutor_diagnosis(target_id)  # type: ignore[return-value]
+
+    def get_tutor_diagnosis(self, diag_id: str) -> dict[str, Any] | None:
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT * FROM mastery_tutor_diagnoses WHERE diag_id = ?",
+                (str(diag_id),),
+            ).fetchone()
+        return self._tutor_diagnosis_from_row(row)
+
+    def get_latest_tutor_diagnosis(self, path_id: str) -> dict[str, Any] | None:
+        path_id = self._validate_id(path_id)
+        with self._connect() as conn:
+            row = conn.execute(
+                """
+                SELECT * FROM mastery_tutor_diagnoses
+                WHERE path_id = ?
+                ORDER BY updated_at DESC LIMIT 1
+                """,
+                (path_id,),
+            ).fetchone()
+        return self._tutor_diagnosis_from_row(row)
+
+    # ---- Node notes ----
+
+    def save_tutor_note(self, path_id: str, kp_id: str, note: dict[str, Any]) -> dict[str, Any]:
+        path_id = self._validate_id(path_id)
+        now = time.time()
+        with self._connect() as conn:
+            conn.execute(
+                """
+                INSERT INTO mastery_tutor_notes (path_id, kp_id, note_json, created_at, updated_at)
+                VALUES (?, ?, ?, ?, ?)
+                ON CONFLICT(path_id, kp_id) DO UPDATE SET
+                    note_json = excluded.note_json,
+                    updated_at = excluded.updated_at
+                """,
+                (path_id, str(kp_id), json.dumps(note, ensure_ascii=False), now, now),
+            )
+            conn.commit()
+        return self.get_tutor_note(path_id, kp_id)  # type: ignore[return-value]
+
+    def get_tutor_note(self, path_id: str, kp_id: str) -> dict[str, Any] | None:
+        path_id = self._validate_id(path_id)
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT * FROM mastery_tutor_notes WHERE path_id = ? AND kp_id = ?",
+                (path_id, str(kp_id)),
+            ).fetchone()
+        if row is None:
+            return None
+        return {
+            "path_id": str(row["path_id"]),
+            "kp_id": str(row["kp_id"]),
+            "note": json.loads(row["note_json"] or "{}"),
+            "created_at": float(row["created_at"]),
+            "updated_at": float(row["updated_at"]),
+        }
+
+    def list_tutor_notes(self, path_id: str) -> dict[str, dict[str, Any]]:
+        path_id = self._validate_id(path_id)
+        with self._connect() as conn:
+            rows = conn.execute(
+                "SELECT * FROM mastery_tutor_notes WHERE path_id = ?",
+                (path_id,),
+            ).fetchall()
+        return {
+            str(row["kp_id"]): {
+                "path_id": str(row["path_id"]),
+                "kp_id": str(row["kp_id"]),
+                "note": json.loads(row["note_json"] or "{}"),
+                "created_at": float(row["created_at"]),
+                "updated_at": float(row["updated_at"]),
+            }
+            for row in rows
+        }
+
+    # ---- Fact verifications ----
+
+    def save_tutor_verification(
+        self,
+        path_id: str,
+        *,
+        session_id: str,
+        message_key: str,
+        result: dict[str, Any],
+    ) -> dict[str, Any]:
+        path_id = self._validate_id(path_id)
+        vid = f"ver_{uuid.uuid4().hex}"
+        now = time.time()
+        with self._connect() as conn:
+            conn.execute(
+                """
+                INSERT INTO mastery_tutor_verifications (
+                    verification_id, path_id, session_id, message_key, result_json, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?)
+                ON CONFLICT(path_id, session_id, message_key) DO UPDATE SET
+                    result_json = excluded.result_json,
+                    created_at = excluded.created_at
+                """,
+                (
+                    vid,
+                    path_id,
+                    str(session_id or ""),
+                    str(message_key),
+                    json.dumps(result, ensure_ascii=False),
+                    now,
+                ),
+            )
+            conn.commit()
+        return result
+
+    def list_tutor_verifications(self, path_id: str, session_id: str) -> dict[str, dict[str, Any]]:
+        path_id = self._validate_id(path_id)
+        with self._connect() as conn:
+            rows = conn.execute(
+                """
+                SELECT message_key, result_json FROM mastery_tutor_verifications
+                WHERE path_id = ? AND session_id = ?
+                """,
+                (path_id, str(session_id or "")),
+            ).fetchall()
+        return {
+            str(row["message_key"]): json.loads(row["result_json"] or "{}")
+            for row in rows
+        }
+
+    # ---- Cross-node reviews ----
+
+    @staticmethod
+    def _cross_review_from_row(row: sqlite3.Row | None) -> dict[str, Any] | None:
+        if row is None:
+            return None
+        return {
+            "cross_id": str(row["cross_id"]),
+            "kp_refs": json.loads(row["kp_refs_json"] or "[]"),
+            "question": str(row["question"] or ""),
+            "bridge_hint": str(row["bridge_hint"] or ""),
+            "answer": str(row["answer"] or ""),
+            "result": json.loads(row["result_json"] or "{}"),
+            "status": str(row["status"] or "open"),
+            "created_at": float(row["created_at"]),
+            "graded_at": float(row["graded_at"]) if row["graded_at"] is not None else None,
+        }
+
+    def create_cross_review(
+        self,
+        *,
+        kp_refs: list[dict[str, str]],
+        question: str,
+        bridge_hint: str,
+    ) -> dict[str, Any]:
+        cross_id = f"cross_{uuid.uuid4().hex}"
+        now = time.time()
+        with self._connect() as conn:
+            conn.execute(
+                """
+                INSERT INTO mastery_cross_reviews (
+                    cross_id, kp_refs_json, question, bridge_hint, status, created_at
+                ) VALUES (?, ?, ?, ?, 'open', ?)
+                """,
+                (cross_id, json.dumps(kp_refs, ensure_ascii=False), question, bridge_hint, now),
+            )
+            conn.commit()
+        return self.get_cross_review(cross_id)  # type: ignore[return-value]
+
+    def get_cross_review(self, cross_id: str) -> dict[str, Any] | None:
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT * FROM mastery_cross_reviews WHERE cross_id = ?",
+                (str(cross_id),),
+            ).fetchone()
+        return self._cross_review_from_row(row)
+
+    def get_open_cross_review(self) -> dict[str, Any] | None:
+        with self._connect() as conn:
+            row = conn.execute(
+                """
+                SELECT * FROM mastery_cross_reviews
+                WHERE status = 'open'
+                ORDER BY created_at DESC LIMIT 1
+                """
+            ).fetchone()
+        return self._cross_review_from_row(row)
+
+    def finish_cross_review(
+        self, cross_id: str, *, answer: str, result: dict[str, Any]
+    ) -> dict[str, Any] | None:
+        now = time.time()
+        with self._connect() as conn:
+            conn.execute(
+                """
+                UPDATE mastery_cross_reviews
+                SET status = 'done', answer = ?, result_json = ?, graded_at = ?
+                WHERE cross_id = ?
+                """,
+                (answer, json.dumps(result, ensure_ascii=False), now, str(cross_id)),
+            )
+            conn.commit()
+        return self.get_cross_review(cross_id)
+
+    def delete_cross_review(self, cross_id: str) -> None:
+        with self._connect() as conn:
+            conn.execute("DELETE FROM mastery_cross_reviews WHERE cross_id = ?", (str(cross_id),))
+            conn.commit()
+
+    def list_cross_reviews(self, *, status: str | None = None, limit: int = 30) -> list[dict[str, Any]]:
+        with self._connect() as conn:
+            if status:
+                rows = conn.execute(
+                    """
+                    SELECT * FROM mastery_cross_reviews
+                    WHERE status = ?
+                    ORDER BY COALESCE(graded_at, created_at) DESC LIMIT ?
+                    """,
+                    (status, max(1, int(limit))),
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    """
+                    SELECT * FROM mastery_cross_reviews
+                    ORDER BY COALESCE(graded_at, created_at) DESC LIMIT ?
+                    """,
+                    (max(1, int(limit)),),
+                ).fetchall()
+        return [item for row in rows if (item := self._cross_review_from_row(row)) is not None]
+
+    # ---- Cross-path learner archive ----
+
+    @staticmethod
+    def _archive_row_to_dict(row: sqlite3.Row) -> dict[str, Any]:
+        keys = row.keys()
+        return {
+            "id": int(row["id"]),
+            "type": str(row["type"]),
+            "note": str(row["note"]),
+            "evidence": str(row["evidence"] or ""),
+            "path_id": row["path_id"],
+            "path_name": str(row["path_name"] or "") if "path_name" in keys else "",
+            "kp_id": str(row["kp_id"] or ""),
+            "resolved": bool(row["resolved"]),
+            "disabled": bool(row["disabled"]),
+            "origin_note": row["origin_note"],
+            "checked_at": float(row["checked_at"]) if row["checked_at"] is not None else None,
+            "created_at": float(row["created_at"]),
+            "updated_at": float(row["updated_at"]),
+        }
+
+    def add_archive_entry(
+        self,
+        *,
+        entry_type: str,
+        note: str,
+        evidence: str = "",
+        path_id: str | None = None,
+        kp_id: str = "",
+    ) -> int:
+        cleaned_note = str(note or "").strip()[:300]
+        if not cleaned_note:
+            return 0
+        now = time.time()
+        with self._connect() as conn:
+            cursor = conn.execute(
+                """
+                INSERT INTO mastery_learner_archive (
+                    type, note, evidence, path_id, kp_id,
+                    resolved, disabled, checked_at, created_at, updated_at
+                ) VALUES (?, ?, ?, ?, ?, 0, 0, ?, ?, ?)
+                """,
+                (
+                    str(entry_type),
+                    cleaned_note,
+                    str(evidence or "").strip()[:600],
+                    path_id,
+                    str(kp_id or ""),
+                    now,
+                    now,
+                    now,
+                ),
+            )
+            conn.commit()
+            return int(cursor.lastrowid or 0)
+
+    def list_archive_entries(
+        self,
+        *,
+        include_resolved: bool = True,
+        include_disabled: bool = True,
+    ) -> list[dict[str, Any]]:
+        clauses: list[str] = []
+        if not include_resolved:
+            clauses.append("a.resolved = 0")
+        if not include_disabled:
+            clauses.append("a.disabled = 0")
+        where_sql = ("WHERE " + " AND ".join(clauses)) if clauses else ""
+        with self._connect() as conn:
+            rows = conn.execute(
+                f"""
+                SELECT a.*,
+                       COALESCE(
+                           NULLIF(json_extract(p.state_json, '$.name'), ''),
+                           NULLIF(m.goal, ''),
+                           a.path_id,
+                           ''
+                       ) AS path_name
+                FROM mastery_learner_archive a
+                LEFT JOIN mastery_paths p ON p.path_id = a.path_id
+                LEFT JOIN mastery_topic_meta m ON m.path_id = a.path_id
+                {where_sql}
+                ORDER BY COALESCE(a.checked_at, a.created_at) DESC, a.id DESC
+                """  # nosec B608 - clauses are static SQL literals
+            ).fetchall()
+        return [self._archive_row_to_dict(row) for row in rows]
+
+    def update_archive_entry(
+        self,
+        entry_id: int,
+        *,
+        note: str | None = None,
+        disabled: bool | None = None,
+        resolved: bool | None = None,
+    ) -> dict[str, Any] | None:
+        now = time.time()
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT * FROM mastery_learner_archive WHERE id = ?",
+                (int(entry_id),),
+            ).fetchone()
+            if row is None:
+                return None
+            new_note = str(note).strip()[:300] if note is not None else str(row["note"])
+            origin = row["origin_note"]
+            if note is not None and new_note != str(row["note"]) and origin is None:
+                origin = str(row["note"])
+            new_disabled = int(bool(disabled)) if disabled is not None else int(row["disabled"])
+            new_resolved = int(bool(resolved)) if resolved is not None else int(row["resolved"])
+            conn.execute(
+                """
+                UPDATE mastery_learner_archive
+                SET note = ?, origin_note = ?, disabled = ?, resolved = ?, updated_at = ?
+                WHERE id = ?
+                """,
+                (new_note, origin, new_disabled, new_resolved, now, int(entry_id)),
+            )
+            conn.commit()
+            updated = conn.execute(
+                "SELECT * FROM mastery_learner_archive WHERE id = ?",
+                (int(entry_id),),
+            ).fetchone()
+        return self._archive_row_to_dict(updated) if updated else None
+
+    def recheck_archive_mistakes(self, path_id: str, kp_id: str, *, passed: bool) -> int:
+        """Bidirectional mistake resolution scoped strictly to (path_id, kp_id)."""
+        path_id = self._validate_id(path_id)
+        now = time.time()
+        with self._connect() as conn:
+            cursor = conn.execute(
+                """
+                UPDATE mastery_learner_archive
+                SET resolved = ?, checked_at = ?, updated_at = ?
+                WHERE path_id = ? AND kp_id = ? AND type = 'mistake' AND disabled = 0
+                """,
+                (1 if passed else 0, now, now, path_id, str(kp_id)),
+            )
+            conn.commit()
+            return int(cursor.rowcount or 0)
 
 
 __all__ = [

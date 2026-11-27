@@ -8,6 +8,7 @@ import html
 import json
 import re
 import time
+from typing import Any, Literal
 import uuid
 
 from fastapi import APIRouter, HTTPException, WebSocket, WebSocketDisconnect
@@ -190,6 +191,8 @@ class KnowledgePointInput(BaseModel):
     name: str = Field(..., min_length=1, max_length=200)
     type: KnowledgeType = KnowledgeType.CONCEPT
     module_id: str = ""
+    brief: str = Field(default="", max_length=400)
+    skill_kind: Literal["concept", "skill"] = "concept"
     prerequisite_ids: list[str] = Field(default_factory=list)
     prerequisite_refs: list[str] = Field(default_factory=list)
     topic_source_ids: list[str] = Field(default_factory=list)
@@ -278,6 +281,8 @@ class ConfirmTopicRequest(GenerateTopicDraftRequest):
     name: str = Field(default="", max_length=120)
     description: str = Field(default="", max_length=500)
     emoji: str = Field(default="🧭", max_length=16)
+    pedagogy_mode: Literal["standard", "socratic_tutor"] = "standard"
+    tutor_config: dict[str, Any] | None = None
     # Optional: a mastery goal is created *before* it has an outline, and the
     # outline is then designed with the tutor in the goal's first session.
     # The region ceiling is the generator's, not a second opinion: a route
@@ -452,6 +457,9 @@ def _topic_payload_from_snapshot(
     return {
         "path_id": path_id,
         "name": learning_policy.path_display_name(progress),
+        "pedagogy_mode": progress.pedagogy_mode,
+        "tutor_config": progress.tutor_config.model_dump(mode="json"),
+        "focused_kp_id": progress.focused_kp_id,
         "metadata": topic.metadata.model_dump(mode="json"),
         "sources": [source.model_dump(mode="json") for source in topic.sources],
         "path_revision": progress.version,
@@ -611,6 +619,7 @@ async def create_topic(body: ConfirmTopicRequest):
         description=body.description.strip(),
         emoji=body.emoji.strip() or "🧭",
         map_seed=store._default_map_seed(path_id),
+        pedagogy_mode=body.pedagogy_mode,
     )
     # A name is a different object from a goal: the goal is the sentence they
     # wrote, the name is the label they will recognise in a list months later.
@@ -634,6 +643,8 @@ async def create_topic(body: ConfirmTopicRequest):
             sources=sources,
             relation_refs=_relation_refs(body.modules, modules),
             source_aliases=source_aliases,
+            pedagogy_mode=body.pedagogy_mode,
+            tutor_config=body.tutor_config,
         )
     except ObjectiveRelationError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
@@ -942,6 +953,8 @@ async def set_learner_override(
         except Exception as exc:
             from deeptutor.learning.service import MasteryInteractionError
 
+            if isinstance(exc, ValueError):
+                raise HTTPException(status_code=400, detail=str(exc)) from exc
             if isinstance(exc, MasteryInteractionError):
                 raise HTTPException(status_code=404, detail=str(exc)) from exc
             raise
@@ -1524,3 +1537,531 @@ async def generate_from_reading(book_id: str, body: GenerateFromReadingRequest):
             records=[NotebookRecordInput(**record) for record in records],
         ),
     )
+
+
+# ── Private Tutor ("socratic_tutor") Endpoints (M1–M4) ──────────────────────
+
+
+class TutorConfigPatchRequest(BaseModel):
+    pedagogy_mode: Literal["standard", "socratic_tutor"] | None = None
+    gate_threshold: int | None = Field(default=None, ge=60, le=95)
+    dim_floor: int | None = Field(default=None, ge=40, le=80)
+    persona: Literal["warm", "strict", "peer", "defense"] | None = None
+    grader_llm: dict[str, Any] | None = None
+    clear_grader_llm: bool = False
+    verify_llm: dict[str, Any] | None = None
+    clear_verify_llm: bool = False
+    strict_dag_unlock: bool | None = None
+    web_search_enabled: bool | None = None
+    learner_prefs: str | None = Field(default=None, max_length=500)
+
+
+class TutorExamCreateRequest(BaseModel):
+    kp_id: str | None = None
+    session_id: str = ""
+
+
+class TutorExamGradeRequest(BaseModel):
+    answers: list[str] = Field(..., min_length=1, max_length=6)
+    attachments: list[dict[str, Any]] = Field(default_factory=list, max_length=8)
+    session_id: str = ""
+
+
+class TutorVerifyRequest(BaseModel):
+    session_id: str = ""
+    message_key: str = Field(..., min_length=1, max_length=200)
+    text: str = Field(..., min_length=1, max_length=20_000)
+    web_search: bool = False
+
+
+class TutorDiagnoseStepRequest(BaseModel):
+    answers: list[str] | None = None
+    finish: bool = False
+    restart: bool = False
+
+
+class TutorDiagnoseBuildRequest(BaseModel):
+    diag_id: str | None = None
+
+
+class TutorNoteGenerateRequest(BaseModel):
+    force: bool = False
+
+
+class TutorArchiveUpdateRequest(BaseModel):
+    note: str | None = Field(default=None, max_length=300)
+    disabled: bool | None = None
+    resolved: bool | None = None
+
+
+class SingleReviewStartRequest(BaseModel):
+    path_id: str
+    kp_id: str
+
+
+class SingleReviewSubmitRequest(BaseModel):
+    path_id: str
+    kp_id: str
+    question: str
+    answer: str
+
+
+class CrossReviewStartRequest(BaseModel):
+    allow_unreviewed: bool = True
+
+
+class CrossReviewSubmitRequest(BaseModel):
+    answer: str = Field(..., min_length=1, max_length=10_000)
+
+
+@router.get("/tutor/personas")
+async def list_tutor_personas():
+    from deeptutor.learning.tutor_personas import persona_menu
+
+    return {"personas": persona_menu()}
+
+
+@router.get("/tutor/commands")
+async def list_tutor_commands():
+    from deeptutor.learning.tutor_commands import command_menu
+
+    return {"commands": command_menu()}
+
+
+@router.patch("/topics/{path_id}/tutor-config")
+async def update_topic_tutor_config(path_id: str, body: TutorConfigPatchRequest):
+    _validate_book_id(path_id)
+    updates: dict[str, Any] = {}
+    for field in (
+        "gate_threshold",
+        "dim_floor",
+        "persona",
+        "strict_dag_unlock",
+        "web_search_enabled",
+        "learner_prefs",
+    ):
+        val = getattr(body, field)
+        if val is not None:
+            updates[field] = val
+    if body.clear_grader_llm:
+        updates["grader_llm"] = None
+    elif body.grader_llm is not None:
+        updates["grader_llm"] = body.grader_llm
+    if body.clear_verify_llm:
+        updates["verify_llm"] = None
+    elif body.verify_llm is not None:
+        updates["verify_llm"] = body.verify_llm
+
+    store = LearningStore()
+    service = LearningService(store)
+    try:
+        await asyncio.to_thread(
+            service.update_tutor_config,
+            path_id,
+            pedagogy_mode=body.pedagogy_mode,
+            config_updates=updates,
+        )
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail="Mastery topic not found") from exc
+    return await asyncio.to_thread(_topic_payload, store, path_id)
+
+
+@router.post("/topics/{path_id}/tutor/focus/{kp_id}")
+async def focus_tutor_kp(path_id: str, kp_id: str):
+    _validate_book_id(path_id)
+    store = LearningStore()
+    service = LearningService(store)
+    try:
+        await asyncio.to_thread(service.set_focused_kp, path_id, kp_id)
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    return await asyncio.to_thread(_topic_payload, store, path_id)
+
+
+@router.get("/topics/{path_id}/tutor/exam/current")
+async def get_current_tutor_exam(path_id: str, kp_id: str | None = None):
+    _validate_book_id(path_id)
+    store = LearningStore()
+    progress = await asyncio.to_thread(store.load, path_id)
+    if progress is None:
+        raise HTTPException(status_code=404, detail="Mastery topic not found")
+    target_kp_id = kp_id or learning_policy.next_objective(progress).knowledge_point_id
+    if not target_kp_id:
+        return {"open_exam": None, "latest_graded": None}
+    open_exam = await asyncio.to_thread(store.get_open_tutor_exam, path_id, target_kp_id)
+    latest_graded = await asyncio.to_thread(store.get_latest_graded_tutor_exam, path_id, target_kp_id)
+    kp, _, _ = learning_policy.find_knowledge_point(progress, target_kp_id)
+    if open_exam is not None and kp is not None:
+        open_exam = {
+            **open_exam,
+            "kp_name": kp.name,
+            "skill_kind": kp.skill_kind,
+            "threshold": progress.tutor_config.gate_threshold,
+            "floor": progress.tutor_config.dim_floor,
+        }
+    if latest_graded is not None and kp is not None:
+        node_state = progress.tutor_nodes.get(kp.id)
+        latest_graded = {
+            **latest_graded,
+            "kp_name": kp.name,
+            "skill_kind": kp.skill_kind,
+            "threshold": progress.tutor_config.gate_threshold,
+            "floor": progress.tutor_config.dim_floor,
+            "attempts": node_state.attempts if node_state else 0,
+            "escalate": bool(
+                not latest_graded.get("passed")
+                and node_state is not None
+                and node_state.attempts >= 3
+            ),
+        }
+    return {"open_exam": open_exam, "latest_graded": latest_graded}
+
+
+@router.post("/topics/{path_id}/tutor/exam")
+async def create_tutor_exam_route(path_id: str, body: TutorExamCreateRequest):
+    _validate_book_id(path_id)
+    from deeptutor.learning.tutor_exam import generate_exam
+
+    store = LearningStore()
+    try:
+        return await generate_exam(
+            store,
+            path_id,
+            kp_id=body.kp_id,
+            session_id=body.session_id,
+            language=get_response_language(),
+        )
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except Exception as exc:
+        raise HTTPException(status_code=502, detail=f"出题失败: {exc}") from exc
+
+
+@router.post("/topics/{path_id}/tutor/exam/{exam_id}/grade")
+async def grade_tutor_exam_route(path_id: str, exam_id: str, body: TutorExamGradeRequest):
+    _validate_book_id(path_id)
+    from deeptutor.learning.tutor_exam import grade_exam
+
+    store = LearningStore()
+    try:
+        async with _exclusive_path_mutation(path_id):
+            result = await grade_exam(
+                store,
+                path_id,
+                exam_id,
+                answers=body.answers,
+                attachments=body.attachments,
+                session_id=body.session_id,
+                language=get_response_language(),
+            )
+        topic = await asyncio.to_thread(_topic_payload, store, path_id)
+        return {"exam": result, "topic": topic}
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except Exception as exc:
+        raise HTTPException(status_code=502, detail=f"判分失败: {exc}") from exc
+
+
+@router.delete("/topics/{path_id}/tutor/exam/{exam_id}")
+async def delete_open_tutor_exam_route(path_id: str, exam_id: str):
+    _validate_book_id(path_id)
+    store = LearningStore()
+    deleted = await asyncio.to_thread(store.delete_open_tutor_exam, path_id, exam_id)
+    if not deleted:
+        raise HTTPException(status_code=404, detail="Open tutor exam not found or already graded")
+    return {"status": "deleted", "exam_id": exam_id}
+
+
+@router.get("/topics/{path_id}/tutor/exam/history")
+async def list_tutor_exam_history(path_id: str, kp_id: str | None = None):
+    _validate_book_id(path_id)
+    store = LearningStore()
+    exams = await asyncio.to_thread(store.list_tutor_exams, path_id, kp_id=kp_id)
+    return {"exams": exams}
+
+
+@router.post("/topics/{path_id}/tutor/verify")
+async def verify_tutor_reply_route(path_id: str, body: TutorVerifyRequest):
+    _validate_book_id(path_id)
+    from deeptutor.learning.tutor_verify import verify_tutor_reply
+
+    store = LearningStore()
+    try:
+        return await verify_tutor_reply(
+            store,
+            path_id,
+            session_id=body.session_id,
+            message_key=body.message_key,
+            text=body.text,
+            web_search=body.web_search,
+            language=get_response_language(),
+        )
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except Exception as exc:
+        raise HTTPException(status_code=502, detail=f"核查失败: {exc}") from exc
+
+
+@router.get("/topics/{path_id}/tutor/verify")
+async def list_tutor_verifications_route(path_id: str, session_id: str = ""):
+    _validate_book_id(path_id)
+    store = LearningStore()
+    items = await asyncio.to_thread(store.list_tutor_verifications, path_id, session_id)
+    return {"verifications": items}
+
+
+@router.get("/topics/{path_id}/tutor/diagnose")
+async def get_tutor_diagnosis_route(path_id: str):
+    _validate_book_id(path_id)
+    from deeptutor.learning.tutor_diagnose import normalize_diag_ask
+
+    store = LearningStore()
+    diag = await asyncio.to_thread(store.get_latest_tutor_diagnosis, path_id)
+    if diag and diag.get("pending_ask"):
+        diag = {
+            **diag,
+            "pending_ask": normalize_diag_ask(diag["pending_ask"], language=get_response_language()),
+        }
+    return {"diagnosis": diag}
+
+
+@router.post("/topics/{path_id}/tutor/diagnose/step")
+async def step_tutor_diagnosis_route(path_id: str, body: TutorDiagnoseStepRequest):
+    _validate_book_id(path_id)
+    from deeptutor.learning.tutor_diagnose import diagnose_step
+
+    store = LearningStore()
+    try:
+        diag = await diagnose_step(
+            store,
+            path_id,
+            answers=body.answers,
+            finish=body.finish,
+            restart=body.restart,
+            language=get_response_language(),
+        )
+        return {"diagnosis": diag}
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except Exception as exc:
+        raise HTTPException(status_code=502, detail=f"摸底失败: {exc}") from exc
+
+
+@router.post("/topics/{path_id}/tutor/diagnose/build")
+async def build_tutor_roadmap_route(path_id: str, body: TutorDiagnoseBuildRequest):
+    _validate_book_id(path_id)
+    from deeptutor.learning.tutor_diagnose import build_roadmap_from_diagnosis
+
+    store = LearningStore()
+    try:
+        async with _exclusive_path_mutation(path_id):
+            built = await build_roadmap_from_diagnosis(
+                store,
+                path_id,
+                diag_id=body.diag_id,
+                language=get_response_language(),
+            )
+        topic = await asyncio.to_thread(_topic_payload, store, path_id)
+        return {**built, "topic": topic}
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except Exception as exc:
+        raise HTTPException(status_code=502, detail=f"路线图生成失败: {exc}") from exc
+
+
+@router.get("/topics/{path_id}/tutor/notes")
+async def list_tutor_notes_route(path_id: str):
+    _validate_book_id(path_id)
+    store = LearningStore()
+    progress = await asyncio.to_thread(store.load, path_id)
+    if progress is None:
+        raise HTTPException(status_code=404, detail="Mastery topic not found")
+    cached = await asyncio.to_thread(store.list_tutor_notes, path_id)
+    nodes_out: list[dict[str, Any]] = []
+    for mod in sorted(progress.modules, key=lambda m: m.order):
+        for kp in mod.knowledge_points:
+            if not learning_policy.is_mastered(progress, kp):
+                continue
+            note_row = cached.get(kp.id)
+            node_state = progress.tutor_nodes.get(kp.id)
+            nodes_out.append(
+                {
+                    "kp_id": kp.id,
+                    "kp_name": kp.name,
+                    "module_name": mod.name,
+                    "brief": kp.brief,
+                    "score": node_state.latest_score if node_state else None,
+                    "note": note_row["note"] if note_row else None,
+                    "updated_at": note_row["updated_at"] if note_row else None,
+                }
+            )
+    return {
+        "path_id": path_id,
+        "topic_name": learning_policy.path_display_name(progress),
+        "notes": nodes_out,
+    }
+
+
+@router.post("/topics/{path_id}/tutor/notes/{kp_id}")
+async def generate_tutor_note_route(
+    path_id: str, kp_id: str, body: TutorNoteGenerateRequest | None = None
+):
+    _validate_book_id(path_id)
+    from deeptutor.learning.tutor_notes import generate_node_note
+
+    store = LearningStore()
+    try:
+        saved = await generate_node_note(
+            store,
+            path_id,
+            kp_id,
+            force=bool(body.force if body else False),
+            language=get_response_language(),
+        )
+        return saved
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except Exception as exc:
+        raise HTTPException(status_code=502, detail=f"笔记生成失败: {exc}") from exc
+
+
+@router.get("/topics/{path_id}/tutor/notes/export")
+async def export_tutor_notes_route(path_id: str):
+    _validate_book_id(path_id)
+    from deeptutor.learning.tutor_notes import export_notes_markdown
+
+    payload = await list_tutor_notes_route(path_id)
+    markdown = export_notes_markdown(payload["topic_name"], payload["notes"])
+    return {"markdown": markdown, "topic_name": payload["topic_name"]}
+
+
+@router.get("/tutor/profile")
+async def get_tutor_profile_route(path_id: str | None = None):
+    from deeptutor.learning.tutor_profile import annotate_archive_rows
+
+    store = LearningStore()
+    rows = await asyncio.to_thread(store.list_archive_entries)
+    annotated = annotate_archive_rows(rows, path_id=path_id or None)
+    return {"entries": annotated, "total": len(annotated)}
+
+
+@router.patch("/tutor/profile/{entry_id}")
+async def update_tutor_profile_entry_route(entry_id: int, body: TutorArchiveUpdateRequest):
+    store = LearningStore()
+    updated = await asyncio.to_thread(
+        store.update_archive_entry,
+        entry_id,
+        note=body.note,
+        disabled=body.disabled,
+        resolved=body.resolved,
+    )
+    if updated is None:
+        raise HTTPException(status_code=404, detail="Archive entry not found")
+    return {"entry": updated}
+
+
+@router.get("/tutor/reviews/queue")
+async def get_tutor_review_queue_route():
+    from deeptutor.learning.tutor_cross_review import build_interleaved_review_queue
+
+    store = LearningStore()
+    return await asyncio.to_thread(build_interleaved_review_queue, store)
+
+
+@router.post("/tutor/reviews/item/start")
+async def start_single_tutor_review_route(body: SingleReviewStartRequest):
+    _validate_book_id(body.path_id)
+    from deeptutor.learning.tutor_cross_review import start_single_transfer_review
+
+    store = LearningStore()
+    try:
+        return await start_single_transfer_review(
+            store, body.path_id, body.kp_id, language=get_response_language()
+        )
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except Exception as exc:
+        raise HTTPException(status_code=502, detail=f"复习出题失败: {exc}") from exc
+
+
+@router.post("/tutor/reviews/item/submit")
+async def submit_single_tutor_review_route(body: SingleReviewSubmitRequest):
+    _validate_book_id(body.path_id)
+    from deeptutor.learning.tutor_cross_review import submit_single_transfer_review
+
+    store = LearningStore()
+    try:
+        return await submit_single_transfer_review(
+            store,
+            body.path_id,
+            body.kp_id,
+            question=body.question,
+            answer=body.answer,
+            language=get_response_language(),
+        )
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except Exception as exc:
+        raise HTTPException(status_code=502, detail=f"复习判分失败: {exc}") from exc
+
+
+@router.post("/tutor/reviews/cross")
+async def start_cross_review_route(body: CrossReviewStartRequest | None = None):
+    from deeptutor.learning.tutor_cross_review import start_cross_review
+
+    store = LearningStore()
+    try:
+        return await start_cross_review(
+            store,
+            allow_unreviewed=bool(body.allow_unreviewed if body else True),
+            language=get_response_language(),
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except Exception as exc:
+        raise HTTPException(status_code=502, detail=f"综合题出题失败: {exc}") from exc
+
+
+@router.post("/tutor/reviews/cross/{cross_id}/submit")
+async def submit_cross_review_route(cross_id: str, body: CrossReviewSubmitRequest):
+    from deeptutor.learning.tutor_cross_review import submit_cross_review
+
+    store = LearningStore()
+    try:
+        return await submit_cross_review(
+            store, cross_id, answer=body.answer, language=get_response_language()
+        )
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except Exception as exc:
+        raise HTTPException(status_code=502, detail=f"综合题判分失败: {exc}") from exc
+
+
+@router.get("/tutor/reviews/cross/history")
+async def list_cross_review_history_route():
+    from deeptutor.learning.tutor_cross_review import _public_cross_row
+
+    store = LearningStore()
+    rows = await asyncio.to_thread(store.list_cross_reviews, status="done", limit=30)
+    items = [item for row in rows if (item := await asyncio.to_thread(_public_cross_row, store, row)) is not None]
+    return {"history": items}

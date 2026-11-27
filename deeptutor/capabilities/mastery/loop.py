@@ -379,6 +379,33 @@ class MasteryLoopCapability:
         if not self.is_active(context):
             return None
         state = context.extension("mastery")
+        socratic_kp_id = str(state.pop("socratic_kp_id", "") or "")
+        socratic_exam_id = str(state.pop("socratic_exam_id", "") or "")
+        socratic_path_id = str(context.metadata.get("mastery_path_id") or "")
+        if socratic_kp_id and socratic_path_id and final_text.strip():
+            from deeptutor.learning.storage import LearningStore
+            from deeptutor.learning.tutor_scaffold import parse_teaching_move
+
+            move = parse_teaching_move(final_text)
+            store = LearningStore()
+            if socratic_exam_id:
+                try:
+                    store.mark_tutor_exam_consumed(socratic_exam_id)
+                except Exception:
+                    logger.debug("Failed to mark tutor exam %s consumed", socratic_exam_id)
+            if move:
+                try:
+                    from deeptutor.learning.models import TutorNodeState
+
+                    def _save_move(tx: Any) -> None:
+                        node = tx.progress.tutor_nodes.setdefault(socratic_kp_id, TutorNodeState())
+                        node.last_move = move
+                        tx.touch()
+
+                    store.mutate(socratic_path_id, _save_move)
+                except Exception:
+                    logger.debug("Failed to save tutor move for %s/%s", socratic_path_id, socratic_kp_id)
+
         notice = ""
         if state.get("profile_write_pending"):
             if not final_text.strip() and not state.get("card_posted"):
@@ -457,8 +484,113 @@ class MasteryLoopCapability:
             "when updated state is needed. Earlier turns' snapshots are historical only.\n"
             + result.content,
         )
+        socratic_block = await self._socratic_turn_context_block(context)
+        if socratic_block:
+            block = PromptBlock("mastery_status_snapshot", block.content + "\n\n" + socratic_block)
         context.extension("mastery")["status_snapshot"] = block.content
         return block
+
+    async def _socratic_turn_context_block(self, context: UnifiedContext) -> str:
+        """Build Private Tutor turn context, increment turn counter, and attach unconsumed exam."""
+        import asyncio
+
+        from deeptutor.learning.models import TutorNodeState
+        from deeptutor.learning.policy import find_knowledge_point, next_objective, path_display_name
+        from deeptutor.learning.storage import LearningStore
+        from deeptutor.learning.tutor_commands import parse_tutor_command
+        from deeptutor.learning.tutor_exam import format_unconsumed_exam_record
+        from deeptutor.learning.tutor_notes import format_summary_text
+        from deeptutor.learning.tutor_profile import format_archive_lines
+        from deeptutor.learning.tutor_prompts import build_tutor_turn_context
+
+        path_id = str(context.metadata.get("mastery_path_id") or "").strip()
+        if not path_id:
+            return ""
+        mode = str(context.metadata.get("mastery_session_mode") or "study").strip().lower()
+        if mode != "study":
+            return ""
+        store = LearningStore()
+        progress = await asyncio.to_thread(store.load, path_id)
+        if progress is None or progress.pedagogy_mode != "socratic_tutor" or not progress.modules:
+            return ""
+
+        context.metadata["mastery_pedagogy_mode"] = progress.pedagogy_mode
+        context.metadata["mastery_tutor_config"] = progress.tutor_config.model_dump(mode="json")
+
+        step = next_objective(progress)
+        kp_id = step.knowledge_point_id
+        if not kp_id:
+            return ""
+        kp, _, _ = find_knowledge_point(progress, kp_id)
+        if kp is None:
+            return ""
+
+        flat_kps = [
+            item
+            for mod in sorted(progress.modules, key=lambda m: m.order)
+            for item in mod.knowledge_points
+        ]
+        kp_idx = next((idx + 1 for idx, item in enumerate(flat_kps) if item.id == kp.id), 1)
+        prev_kp = flat_kps[kp_idx - 2] if kp_idx >= 2 else None
+        prev_summary_text = ""
+        if prev_kp is not None and prev_kp.id in progress.tutor_nodes:
+            prev_summary_text = format_summary_text(progress.tutor_nodes[prev_kp.id].summary)
+
+        parsed_cmd = parse_tutor_command(context.user_message or "")
+        user_msg = str(context.user_message or "").strip()
+        is_opening = not user_msg
+
+        def _bump_turns(tx: Any) -> TutorNodeState:
+            node = tx.progress.tutor_nodes.setdefault(kp.id, TutorNodeState())
+            if not is_opening:
+                node.turns += 1
+                tx.touch()
+            return node.model_copy(deep=True)
+
+        _, node_state = await asyncio.to_thread(store.mutate, path_id, _bump_turns)
+        topic = await asyncio.to_thread(store.get_topic, path_id, progress=progress)
+        archive_rows = await asyncio.to_thread(
+            store.list_archive_entries, include_resolved=False, include_disabled=False
+        )
+        archive_lines = format_archive_lines(archive_rows, path_id=path_id)
+        material_names = [
+            src.label
+            for src in (topic.sources if topic else [])
+            if src.kind.value != "goal" and src.label.strip()
+        ]
+        exam_id, exam_record_text = await asyncio.to_thread(
+            format_unconsumed_exam_record, store, path_id, kp.id
+        )
+
+        state = context.extension("mastery")
+        state["socratic_kp_id"] = kp.id
+        if exam_id:
+            state["socratic_exam_id"] = exam_id
+
+        return build_tutor_turn_context(
+            topic_name=path_display_name(progress),
+            goal=topic.metadata.goal if topic else "",
+            kp_idx=kp_idx,
+            kp_total=len(flat_kps),
+            kp_id=kp.id,
+            kp_name=kp.name,
+            kp_brief=kp.brief,
+            skill_kind=kp.skill_kind,
+            turns=node_state.turns,
+            attempts=node_state.attempts,
+            latest_score=node_state.latest_score,
+            threshold=progress.tutor_config.gate_threshold,
+            active_gaps=node_state.active_gaps,
+            diag_area=node_state.diag_area,
+            persona=progress.tutor_config.persona,
+            prev_summary_text=prev_summary_text,
+            archive_lines=archive_lines,
+            material_names=material_names,
+            exam_record_text=exam_record_text,
+            command_id=parsed_cmd.cmd.id if parsed_cmd else "",
+            command_args=parsed_cmd.args if parsed_cmd else "",
+            opening=is_opening,
+        )
 
     def pre_loop_seed(self, context: UnifiedContext) -> str:
         """Hand over whatever this turn already settled on the open card.

@@ -38,7 +38,7 @@ _PROVIDER_REASONING_PATTERNS = {
 # top-level ``reasoning_effort`` field. Substring match — also catches the
 # ``models/<id>`` prefix some clients use.
 _PROVIDER_DEFAULT_OFF_PATTERNS: dict[str, tuple[str, ...]] = {
-    "gemini": ("gemini-2.5", "gemini-3"),
+    "gemini": ("gemini-2.5", "gemini-3", "gemini-4"),
 }
 # Models matched above that cannot turn thinking off at all: they reject
 # ``reasoning_effort="none"`` with a 400, and "minimal" is the lowest level
@@ -46,6 +46,11 @@ _PROVIDER_DEFAULT_OFF_PATTERNS: dict[str, tuple[str, ...]] = {
 # to one table is an obvious prompt to check the other.
 _MINIMAL_NOT_OFF_PATTERNS: dict[str, tuple[str, ...]] = {
     "gemini": ("gemini-3", "gemini-2.5-pro"),
+}
+# Gemini 4 models reject both ``"none"`` and ``"minimal"`` with HTTP 400;
+# ``"low"`` is the lowest thinking level they accept.
+_LOW_NOT_OFF_PATTERNS: dict[str, tuple[str, ...]] = {
+    "gemini": ("gemini-4",),
 }
 _CUSTOM_MODEL_THINKING_STYLES: tuple[tuple[tuple[str, ...], str], ...] = (
     (("qwen3", "qwen-3", "qwq", "qwen-plus"), "enable_thinking"),
@@ -146,6 +151,8 @@ def default_reasoning_effort_for(provider: str | None, model: str | None) -> str
     provider_name = (provider or "").strip().lower()
     off_patterns = _PROVIDER_DEFAULT_OFF_PATTERNS.get(provider_name)
     if off_patterns and _matches(model or "", off_patterns):
+        if _matches(model or "", _LOW_NOT_OFF_PATTERNS.get(provider_name, ())):
+            return "low"
         if _matches(model or "", _MINIMAL_NOT_OFF_PATTERNS.get(provider_name, ())):
             return "minimal"
         return "none"
@@ -155,16 +162,19 @@ def default_reasoning_effort_for(provider: str | None, model: str | None) -> str
 def thinking_off_effort_for(provider: str | None, model: str | None) -> str:
     """The lowest effort *model* actually accepts as "thinking off".
 
-    ``"none"`` for almost everything, ``"minimal"`` for the families that
-    answer HTTP 400 to it (#734). The rule already existed inside
+    ``"none"`` for almost everything, ``"minimal"`` for families that answer
+    HTTP 400 to ``"none"`` (#734), and ``"low"`` for Gemini 4 models that
+    reject both ``"none"`` and ``"minimal"``. The rule already existed inside
     :func:`default_reasoning_effort_for`, but that function is consulted only
     when the caller says nothing — so a caller that asks for ``"none"``
     itself, as the reader-facing book blocks do, skipped the narrowing and got
     the 400 the table exists to prevent. Naming it here keeps it beside
-    :data:`_MINIMAL_NOT_OFF_PATTERNS`, so adding a family to that table is
-    still an obvious prompt to check this one.
+    :data:`_MINIMAL_NOT_OFF_PATTERNS` and :data:`_LOW_NOT_OFF_PATTERNS`, so
+    adding a family to one table is an obvious prompt to check this one.
     """
     provider_name = (provider or "").strip().lower()
+    if _matches(model or "", _LOW_NOT_OFF_PATTERNS.get(provider_name, ())):
+        return "low"
     if _matches(model or "", _MINIMAL_NOT_OFF_PATTERNS.get(provider_name, ())):
         return "minimal"
     return "none"
@@ -232,6 +242,11 @@ def build_openai_compatible_reasoning_kwargs(
         # An explicit "off" is subject to the same vendor limit as an inferred
         # one — see ``thinking_off_effort_for``.
         resolved_effort = thinking_off_effort_for(provider_name, model_name)
+    elif str(resolved_effort).strip().lower() in {"minimal", "minimum"} and _matches(
+        model_name, _LOW_NOT_OFF_PATTERNS.get(provider_name, ())
+    ):
+        # Gemini 4 rejects ``minimal`` with HTTP 400 as well; narrow to ``low``.
+        resolved_effort = "low"
 
     semantic_effort: str | None = None
     if isinstance(resolved_effort, str):
