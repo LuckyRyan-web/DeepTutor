@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+from collections.abc import Awaitable, Callable
 from typing import Any
 import uuid
 
@@ -18,6 +19,7 @@ from deeptutor.learning.objective_relations import validate_objective_relations
 from deeptutor.learning.tutor_llm import complete_tutor_json, resolve_tutor_llm
 from deeptutor.learning.tutor_profile import format_archive_lines
 from deeptutor.learning.tutor_prompts import tutor_prompt
+from deeptutor.learning.storage import JobCancelledError
 from deeptutor.learning.tutor_scaffold import classify_node_area
 
 logger = logging.getLogger(__name__)
@@ -289,6 +291,8 @@ async def build_roadmap_from_diagnosis(
     *,
     diag_id: str | None = None,
     language: str = "zh",
+    job_id: str | None = None,
+    on_stage: Callable[[str], Awaitable[None]] | None = None,
 ) -> dict[str, Any]:
     """Generate and commit a DAG roadmap tailored to the diagnostic profile."""
     progress = await asyncio.to_thread(store.load, path_id)
@@ -333,6 +337,8 @@ async def build_roadmap_from_diagnosis(
     if materials_text:
         prompt_parts.append("\n随附材料（节点拆解贴着材料实际内容走）：\n" + "\n".join(materials_text))
 
+    if on_stage is not None:
+        await on_stage("llm_roadmap")
     llm_cfg, _ = resolve_tutor_llm(progress.tutor_config.grader_llm, prefer_task=True)
     raw = await complete_tutor_json(
         llm_cfg,
@@ -421,6 +427,8 @@ async def build_roadmap_from_diagnosis(
     def _commit(tx: Any) -> None:
         from deeptutor.learning.service import LearningService
 
+        if job_id and tx.is_job_cancelled(job_id):
+            raise JobCancelledError(f"Job {job_id} was cancelled before committing roadmap")
         svc = LearningService(store)
         if suggested_title and (not tx.progress.name or tx.progress.name == goal_text[:32]):
             tx.progress.name = suggested_title

@@ -40,3 +40,9 @@ def mount_module_routes(app: FastAPI, loader: RouterLoader) -> None:
         tags=["modules"],
         dependencies=[Depends(require_auth)],
     )
+    loader.include(
+        "deeptutor.api.routers.async_jobs:router",
+        prefix="/api/jobs",
+        tags=["async-jobs"],
+        dependencies=[Depends(require_auth)],
+    )

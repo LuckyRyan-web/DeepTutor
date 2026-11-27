@@ -1,4 +1,5 @@
 import type { LearningOrigin } from "@/lib/learning-library";
+import type { AsyncJob } from "./async-jobs-api";
 import { apiUrl, apiFetch } from "./api";
 
 export interface ModuleInit {
@@ -432,7 +433,7 @@ export async function generateModulesFromNotebook(
   bookId: string,
   notebookId: string,
   records: { id: string; type: string; title: string; output: string }[],
-): Promise<{ modules: ModuleInit[] }> {
+): Promise<{ job: AsyncJob }> {
   const res = await apiFetch(
     apiUrl(
       `/api/mastery-paths/progress/${encodeURIComponent(bookId)}/generate-from-notebook`,

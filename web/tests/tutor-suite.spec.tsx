@@ -20,6 +20,7 @@ import { TutorDiagnosePanel } from "@/components/space/learning/TutorDiagnosePan
 import { initI18n } from "@/i18n/init";
 import * as learningApi from "@/lib/learning-api";
 import type { MasteryMap, MasteryTopic } from "@/lib/learning-api";
+import * as asyncJobsApi from "@/lib/async-jobs-api";
 import * as tutorApi from "@/lib/tutor-api";
 import type { CrossReviewItem, TutorExam, VerifyResult } from "@/lib/tutor-api";
 import {
@@ -584,6 +585,7 @@ describe("P0/P1 gate and visibility guards", () => {
   });
 
   it("deduplicates duplicate diagnosis options in TutorDiagnosePanel", async () => {
+    vi.spyOn(asyncJobsApi, "fetchActiveJob").mockResolvedValue(null);
     const fetchSpy = vi
       .spyOn(tutorApi, "fetchTutorDiagnosis")
       .mockResolvedValue({
@@ -610,6 +612,7 @@ describe("P0/P1 gate and visibility guards", () => {
           created_at: 1000,
           updated_at: 1000,
         },
+        active_job: null,
       });
 
     render(<TutorDiagnosePanel pathId="path-1" onRoadmapBuilt={vi.fn()} />);
@@ -619,5 +622,133 @@ describe("P0/P1 gate and visibility guards", () => {
     });
     expect(screen.getAllByRole("button", { name: "不太清楚" })).toHaveLength(1);
     fetchSpy.mockRestore();
+  });
+
+  it("resumes tutor roadmap build loading after refresh via active_job", async () => {
+    vi.spyOn(asyncJobsApi, "fetchActiveJob").mockResolvedValue({
+      job_id: "job-refresh",
+      scope_key: "tutor:diagnose_build:path-1",
+      kind: "tutor_diagnose_build",
+      status: "running",
+      stage: "llm_roadmap",
+      progress_meta: {},
+      result: null,
+      error: "",
+      owner_user_id: "u1",
+      created_at: Math.floor(Date.now() / 1000) - 30,
+      updated_at: Math.floor(Date.now() / 1000),
+      finished_at: null,
+    });
+    vi.spyOn(tutorApi, "fetchTutorDiagnosis").mockResolvedValue({
+      diagnosis: {
+        diag_id: "diag-ready",
+        path_id: "path-1",
+        status: "ready",
+        rounds: [],
+        pending_ask: [],
+        profile: {
+          level: "Intermediate",
+          evidence: [],
+          known: ["basics"],
+          gaps: ["advanced"],
+          goal: "exam",
+          suggestNodes: 6,
+        },
+        created_at: 1000,
+        updated_at: 1000,
+      },
+      active_job: {
+        job_id: "job-refresh",
+        scope_key: "tutor:diagnose_build:path-1",
+        kind: "tutor_diagnose_build",
+        status: "running",
+        stage: "llm_roadmap",
+        progress_meta: {},
+        result: null,
+        error: "",
+        owner_user_id: "u1",
+        created_at: Math.floor(Date.now() / 1000) - 30,
+        updated_at: Math.floor(Date.now() / 1000),
+        finished_at: null,
+      },
+    });
+
+    render(<TutorDiagnosePanel pathId="path-1" onRoadmapBuilt={vi.fn()} />);
+
+    await waitFor(() => {
+      expect(screen.getByRole("status")).toBeInTheDocument();
+      expect(screen.getByText(/Building Personalized DAG Roadmap/i)).toBeInTheDocument();
+      expect(screen.getByRole("button", { name: /Cancel task/i })).toBeInTheDocument();
+    });
+  });
+
+  it("starts async roadmap build and cancels from TutorDiagnosePanel", async () => {
+    const onRoadmapBuilt = vi.fn();
+    const runningJob = {
+      job_id: "job-build",
+      scope_key: "tutor:diagnose_build:path-1",
+      kind: "tutor_diagnose_build",
+      status: "running" as const,
+      stage: "commit",
+      progress_meta: {},
+      result: null,
+      error: "",
+      owner_user_id: "u1",
+      created_at: Math.floor(Date.now() / 1000),
+      updated_at: Math.floor(Date.now() / 1000),
+      finished_at: null,
+    };
+    const cancelledJob = { ...runningJob, status: "cancelled" as const, finished_at: Math.floor(Date.now() / 1000) };
+
+    vi.spyOn(asyncJobsApi, "fetchActiveJob").mockResolvedValue(null);
+    vi.spyOn(tutorApi, "fetchTutorDiagnosis").mockResolvedValue({
+      diagnosis: {
+        diag_id: "diag-ready",
+        path_id: "path-1",
+        status: "ready",
+        rounds: [],
+        pending_ask: [],
+        profile: {
+          level: "Intermediate",
+          evidence: [],
+          known: [],
+          gaps: [],
+          goal: "",
+          suggestNodes: 6,
+        },
+        created_at: 1000,
+        updated_at: 1000,
+      },
+      active_job: null,
+    });
+    vi.spyOn(tutorApi, "buildTutorRoadmap").mockResolvedValue({ job: runningJob });
+    vi.spyOn(asyncJobsApi, "fetchJob").mockResolvedValue(runningJob);
+    const cancelSpy = vi
+      .spyOn(asyncJobsApi, "cancelAsyncJob")
+      .mockResolvedValue(cancelledJob);
+
+    const user = userEvent.setup();
+    render(<TutorDiagnosePanel pathId="path-1" onRoadmapBuilt={onRoadmapBuilt} />);
+
+    await waitFor(() => {
+      expect(
+        screen.getByRole("button", { name: /Build Personalized DAG Roadmap/i }),
+      ).toBeInTheDocument();
+    });
+    await user.click(
+      screen.getByRole("button", { name: /Build Personalized DAG Roadmap/i }),
+    );
+
+    await waitFor(() => {
+      expect(screen.getByRole("status")).toBeInTheDocument();
+    });
+
+    await user.click(screen.getByRole("button", { name: /Cancel task/i }));
+
+    await waitFor(() => {
+      expect(cancelSpy).toHaveBeenCalledWith("job-build");
+      expect(screen.getByText(/Roadmap generation was cancelled/i)).toBeInTheDocument();
+    });
+    expect(onRoadmapBuilt).not.toHaveBeenCalled();
   });
 });

@@ -2,6 +2,7 @@
  * REST client helpers for Private Tutor ("socratic_tutor") endpoints (M1–M4).
  */
 
+import type { AsyncJob } from "./async-jobs-api";
 import { apiFetch, apiUrl } from "./api";
 import type {
   MasteryTopic,
@@ -292,7 +293,10 @@ export function fetchTutorVerifications(pathId: string, sessionId: string) {
 }
 
 export function fetchTutorDiagnosis(pathId: string) {
-  return tutorJson<{ diagnosis: TutorDiagnosis | null }>(
+  return tutorJson<{
+    diagnosis: TutorDiagnosis | null;
+    active_job?: AsyncJob | null;
+  }>(
     `/api/mastery-paths/topics/${encodeURIComponent(pathId)}/tutor/diagnose`,
     { cache: "no-store" },
     "load diagnosis",
@@ -315,7 +319,7 @@ export function stepTutorDiagnosis(
 }
 
 export function buildTutorRoadmap(pathId: string, diagId?: string) {
-  return tutorJson<{ path_id: string; topic: MasteryTopic; diag_id: string }>(
+  return tutorJson<{ job: AsyncJob }>(
     `/api/mastery-paths/topics/${encodeURIComponent(pathId)}/tutor/diagnose/build`,
     {
       method: "POST",

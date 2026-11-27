@@ -4,6 +4,9 @@ import type { LearningOrigin } from "@/lib/learning-library";
 // specific so we don't have to keep these in lock-step.
 
 export type BookStatus =
+  | "generating_proposal"
+  | "proposal_cancelled"
+  | "building_spine"
   | "draft"
   | "spine_ready"
   | "compiling"

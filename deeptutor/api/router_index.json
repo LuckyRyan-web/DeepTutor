@@ -1,5 +1,5 @@
 {
-  "fingerprint": "b3ff4a2963d642a226ba3b8fd034f616c878ec27cdb071e720e82674dabd3b75",
+  "fingerprint": "c055eb5c3c4a11202e83071684816566cf7382cc7ef30b49e7084df8867d2ec4",
   "routers": {
     "deeptutor.api.routers.auth:router": [
       {
@@ -1488,6 +1488,206 @@
         "methods": [
           "POST"
         ]
+      },
+      {
+        "path": "/tutor/personas",
+        "name": "list_tutor_personas",
+        "kind": "http",
+        "methods": [
+          "GET"
+        ]
+      },
+      {
+        "path": "/tutor/commands",
+        "name": "list_tutor_commands",
+        "kind": "http",
+        "methods": [
+          "GET"
+        ]
+      },
+      {
+        "path": "/topics/{path_id}/tutor-config",
+        "name": "update_topic_tutor_config",
+        "kind": "http",
+        "methods": [
+          "PATCH"
+        ]
+      },
+      {
+        "path": "/topics/{path_id}/tutor/focus/{kp_id}",
+        "name": "focus_tutor_kp",
+        "kind": "http",
+        "methods": [
+          "POST"
+        ]
+      },
+      {
+        "path": "/topics/{path_id}/tutor/exam/current",
+        "name": "get_current_tutor_exam",
+        "kind": "http",
+        "methods": [
+          "GET"
+        ]
+      },
+      {
+        "path": "/topics/{path_id}/tutor/exam",
+        "name": "create_tutor_exam_route",
+        "kind": "http",
+        "methods": [
+          "POST"
+        ]
+      },
+      {
+        "path": "/topics/{path_id}/tutor/exam/{exam_id}/grade",
+        "name": "grade_tutor_exam_route",
+        "kind": "http",
+        "methods": [
+          "POST"
+        ]
+      },
+      {
+        "path": "/topics/{path_id}/tutor/exam/{exam_id}",
+        "name": "delete_open_tutor_exam_route",
+        "kind": "http",
+        "methods": [
+          "DELETE"
+        ]
+      },
+      {
+        "path": "/topics/{path_id}/tutor/exam/history",
+        "name": "list_tutor_exam_history",
+        "kind": "http",
+        "methods": [
+          "GET"
+        ]
+      },
+      {
+        "path": "/topics/{path_id}/tutor/verify",
+        "name": "verify_tutor_reply_route",
+        "kind": "http",
+        "methods": [
+          "POST"
+        ]
+      },
+      {
+        "path": "/topics/{path_id}/tutor/verify",
+        "name": "list_tutor_verifications_route",
+        "kind": "http",
+        "methods": [
+          "GET"
+        ]
+      },
+      {
+        "path": "/topics/{path_id}/tutor/diagnose",
+        "name": "get_tutor_diagnosis_route",
+        "kind": "http",
+        "methods": [
+          "GET"
+        ]
+      },
+      {
+        "path": "/topics/{path_id}/tutor/diagnose/step",
+        "name": "step_tutor_diagnosis_route",
+        "kind": "http",
+        "methods": [
+          "POST"
+        ]
+      },
+      {
+        "path": "/topics/{path_id}/tutor/diagnose/build",
+        "name": "build_tutor_roadmap_route",
+        "kind": "http",
+        "methods": [
+          "POST"
+        ]
+      },
+      {
+        "path": "/topics/{path_id}/tutor/notes",
+        "name": "list_tutor_notes_route",
+        "kind": "http",
+        "methods": [
+          "GET"
+        ]
+      },
+      {
+        "path": "/topics/{path_id}/tutor/notes/{kp_id}",
+        "name": "generate_tutor_note_route",
+        "kind": "http",
+        "methods": [
+          "POST"
+        ]
+      },
+      {
+        "path": "/topics/{path_id}/tutor/notes/export",
+        "name": "export_tutor_notes_route",
+        "kind": "http",
+        "methods": [
+          "GET"
+        ]
+      },
+      {
+        "path": "/tutor/profile",
+        "name": "get_tutor_profile_route",
+        "kind": "http",
+        "methods": [
+          "GET"
+        ]
+      },
+      {
+        "path": "/tutor/profile/{entry_id}",
+        "name": "update_tutor_profile_entry_route",
+        "kind": "http",
+        "methods": [
+          "PATCH"
+        ]
+      },
+      {
+        "path": "/tutor/reviews/queue",
+        "name": "get_tutor_review_queue_route",
+        "kind": "http",
+        "methods": [
+          "GET"
+        ]
+      },
+      {
+        "path": "/tutor/reviews/item/start",
+        "name": "start_single_tutor_review_route",
+        "kind": "http",
+        "methods": [
+          "POST"
+        ]
+      },
+      {
+        "path": "/tutor/reviews/item/submit",
+        "name": "submit_single_tutor_review_route",
+        "kind": "http",
+        "methods": [
+          "POST"
+        ]
+      },
+      {
+        "path": "/tutor/reviews/cross",
+        "name": "start_cross_review_route",
+        "kind": "http",
+        "methods": [
+          "POST"
+        ]
+      },
+      {
+        "path": "/tutor/reviews/cross/{cross_id}/submit",
+        "name": "submit_cross_review_route",
+        "kind": "http",
+        "methods": [
+          "POST"
+        ]
+      },
+      {
+        "path": "/tutor/reviews/cross/history",
+        "name": "list_cross_review_history_route",
+        "kind": "http",
+        "methods": [
+          "GET"
+        ]
       }
     ],
     "deeptutor.api.routers.file_library:router": [
@@ -2204,8 +2404,40 @@
         ]
       },
       {
+        "path": "/books/start",
+        "name": "start_create_book",
+        "kind": "http",
+        "methods": [
+          "POST"
+        ]
+      },
+      {
         "path": "/books",
         "name": "create_book",
+        "kind": "http",
+        "methods": [
+          "POST"
+        ]
+      },
+      {
+        "path": "/books/{book_id}/confirm-proposal/start",
+        "name": "start_confirm_proposal_route",
+        "kind": "http",
+        "methods": [
+          "POST"
+        ]
+      },
+      {
+        "path": "/books/{book_id}/cancel-generation",
+        "name": "cancel_generation_route",
+        "kind": "http",
+        "methods": [
+          "POST"
+        ]
+      },
+      {
+        "path": "/books/{book_id}/retry-proposal",
+        "name": "retry_proposal_route",
         "kind": "http",
         "methods": [
           "POST"
@@ -5857,6 +6089,40 @@
         "kind": "http",
         "methods": [
           "GET"
+        ]
+      }
+    ],
+    "deeptutor.api.routers.async_jobs:router": [
+      {
+        "path": "",
+        "name": "list_jobs",
+        "kind": "http",
+        "methods": [
+          "GET"
+        ]
+      },
+      {
+        "path": "/active",
+        "name": "get_active_job",
+        "kind": "http",
+        "methods": [
+          "GET"
+        ]
+      },
+      {
+        "path": "/{job_id}",
+        "name": "get_job",
+        "kind": "http",
+        "methods": [
+          "GET"
+        ]
+      },
+      {
+        "path": "/{job_id}/cancel",
+        "name": "cancel_job",
+        "kind": "http",
+        "methods": [
+          "POST"
         ]
       }
     ]

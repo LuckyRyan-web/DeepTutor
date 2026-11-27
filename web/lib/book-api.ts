@@ -150,6 +150,41 @@ export const bookApi = {
     request<{ page: Page }>(
       `/books/${encodeURIComponent(book_id)}/pages/${encodeURIComponent(page_id)}`,
     ),
+  startCreateBook: (payload: CreateBookPayload) =>
+    request<{ book: Book }>("/books/start", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
+
+  startConfirmProposal: (
+    book_id: string,
+    proposal?: BookProposal,
+    expected_revision?: number,
+  ) =>
+    request<{ book: Book; book_revision: number }>(
+      `/books/${encodeURIComponent(book_id)}/confirm-proposal/start`,
+      {
+        method: "POST",
+        body: JSON.stringify({
+          book_id,
+          proposal: proposal ?? null,
+          expected_revision,
+        }),
+      },
+    ),
+
+  cancelGeneration: (book_id: string) =>
+    request<{ book: Book }>(
+      `/books/${encodeURIComponent(book_id)}/cancel-generation`,
+      { method: "POST" },
+    ),
+
+  retryProposal: (book_id: string) =>
+    request<{ book: Book }>(
+      `/books/${encodeURIComponent(book_id)}/retry-proposal`,
+      { method: "POST" },
+    ),
+
   create: (
     payload: CreateBookPayload,
     onEvent?: (event: BookWsEvent) => void,

@@ -108,6 +108,10 @@ class PathLeaseConflictError(LearningStoreError):
         )
 
 
+class JobCancelledError(LearningStoreError):
+    """Raised when a durable commit is blocked by a cancelled async job fence."""
+
+
 class LearningTransaction:
     """Unit-of-work over one locked ``LearningProgress`` aggregate.
 
@@ -133,6 +137,17 @@ class LearningTransaction:
 
     def touch(self) -> None:
         self.changed = True
+
+    def is_job_cancelled(self, job_id: str) -> bool:
+        """Read a cancel fence on the open transaction connection only."""
+        target = str(job_id or "").strip()
+        if not target:
+            return False
+        row = self._conn.execute(
+            "SELECT 1 FROM mastery_job_fences WHERE job_id = ? AND cancelled = 1",
+            (target,),
+        ).fetchone()
+        return row is not None
 
     def emit(
         self,
@@ -712,6 +727,15 @@ class LearningStore:
                     );
                     CREATE INDEX IF NOT EXISTS idx_tutor_diagnoses_path
                         ON mastery_tutor_diagnoses(path_id, updated_at DESC);
+
+                    CREATE TABLE IF NOT EXISTS mastery_job_fences (
+                        job_id TEXT PRIMARY KEY,
+                        path_id TEXT NOT NULL,
+                        cancelled INTEGER NOT NULL DEFAULT 1,
+                        created_at REAL NOT NULL
+                    );
+                    CREATE INDEX IF NOT EXISTS idx_mastery_job_fences_path
+                        ON mastery_job_fences(path_id);
 
                     CREATE TABLE IF NOT EXISTS mastery_tutor_notes (
                         path_id TEXT NOT NULL REFERENCES mastery_paths(path_id) ON DELETE CASCADE,
@@ -2667,6 +2691,27 @@ class LearningStore:
             ).fetchone()
         return self._tutor_diagnosis_from_row(row)
 
+    def mark_job_cancelled(self, job_id: str, path_id: str) -> None:
+        """Persist a cancel fence checked inside ``LearningStore.transaction``."""
+        job_id = str(job_id or "").strip()
+        path_id = self._validate_id(path_id)
+        if not job_id:
+            raise ValueError("job_id is required")
+        now = time.time()
+        with self._connect() as conn:
+            conn.execute(
+                """
+                INSERT INTO mastery_job_fences (job_id, path_id, cancelled, created_at)
+                VALUES (?, ?, 1, ?)
+                ON CONFLICT(job_id) DO UPDATE SET
+                    path_id = excluded.path_id,
+                    cancelled = 1,
+                    created_at = excluded.created_at
+                """,
+                (job_id, path_id, now),
+            )
+            conn.commit()
+
     # ---- Node notes ----
 
     def save_tutor_note(self, path_id: str, kp_id: str, note: dict[str, Any]) -> dict[str, Any]:
@@ -3013,6 +3058,7 @@ class LearningStore:
 
 
 __all__ = [
+    "JobCancelledError",
     "LearningConflictError",
     "LearningStore",
     "LearningStoreError",

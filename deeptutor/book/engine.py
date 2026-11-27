@@ -41,6 +41,7 @@ after the call that queued it has returned.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 from dataclasses import dataclass, field
 from functools import partial
 import logging
@@ -329,7 +330,67 @@ class BookEngine:
             options=compiler_options or CompilerOptions(phase=2),
         )
         self._runtimes: dict[str, _BookRuntime] = {}
+        self._generation_tasks: dict[str, asyncio.Task[Any]] = {}
         self._global_lock = asyncio.Lock()
+
+    def _save_book_if_active(self, book: Book, expected_status: BookStatus) -> None:
+        on_disk = self.storage.load_book(book.id)
+        if on_disk is None:
+            raise ValueError(f"Book {book.id} not found")
+        if on_disk.status != expected_status:
+            raise asyncio.CancelledError(
+                f"Book {book.id} left {expected_status.value} (now {on_disk.status.value})"
+            )
+        self.storage.save_book(book)
+
+    def _save_spine_if_active(
+        self, book_id: str, spine: Spine, *, expected_status: BookStatus
+    ) -> None:
+        on_disk = self.storage.load_book(book_id)
+        if on_disk is None:
+            raise ValueError(f"Book {book_id} not found")
+        if on_disk.status != expected_status:
+            raise asyncio.CancelledError(
+                f"Book {book_id} left {expected_status.value} (now {on_disk.status.value})"
+            )
+        self.storage.save_spine(spine)
+
+    def reconcile_stale_generation(self, book: Book) -> Book:
+        """Mark interrupted background work when no in-process task owns it."""
+        if book.status not in (BookStatus.GENERATING_PROPOSAL, BookStatus.BUILDING_SPINE):
+            return book
+        task = self._generation_tasks.get(book.id)
+        if task is not None and not task.done():
+            return book
+        metadata = dict(book.metadata or {})
+        if book.status == BookStatus.GENERATING_PROPOSAL:
+            book.status = BookStatus.PROPOSAL_CANCELLED
+            metadata["proposal_interrupted"] = True
+        else:
+            book.status = BookStatus.DRAFT
+            metadata["spine_interrupted"] = True
+        book.metadata = metadata
+        book.updated_at = time.time()
+        self.storage.save_book(book)
+        return book
+
+    def _spawn_generation_task(self, book_id: str, coro: Any) -> asyncio.Task[Any]:
+        task = asyncio.create_task(coro)
+
+        def _release(done: asyncio.Task[Any]) -> None:
+            if self._generation_tasks.get(book_id) is done:
+                self._generation_tasks.pop(book_id, None)
+
+        task.add_done_callback(_release)
+        self._generation_tasks[book_id] = task
+        return task
+
+    async def _await_task_cancel(self, task: asyncio.Task[Any] | None) -> None:
+        if task is None or task.done():
+            return
+        task.cancel()
+        with contextlib.suppress(asyncio.CancelledError, Exception):
+            await task
 
     # ── Discovery / lifecycle ────────────────────────────────────────────
 
@@ -395,6 +456,9 @@ class BookEngine:
         return progress
 
     def delete_book(self, book_id: str) -> bool:
+        generation = self._generation_tasks.pop(book_id, None)
+        if generation is not None and not generation.done():
+            generation.cancel()
         runtime = self._runtimes.pop(book_id, None)
         if runtime is not None:
             if runtime.worker and not runtime.worker.done():
@@ -553,6 +617,260 @@ class BookEngine:
         agent = IdeationAgent(language=language)
         return await agent.process(ideation_context=ctx)
 
+    @workspace_writer
+    @_with_book_sources
+    async def _background_generate_proposal(
+        self,
+        *,
+        book_id: str,
+        ideation_ctx: IdeationContext,
+        language: str,
+        progress_message: str = "Generating book proposal…",
+        capture_kb_fingerprints: bool = False,
+    ) -> None:
+        bus = get_book_bus(book_id)
+        bstream = BookStream(bus)
+        async with bstream.stage(STAGE_IDEATION):
+            await bstream.progress(progress_message, stage=STAGE_IDEATION)
+            proposal = await self._run_ideation(ideation_ctx, language)
+            current = self.storage.load_book(book_id)
+            if current is None or current.status != BookStatus.GENERATING_PROPOSAL:
+                raise asyncio.CancelledError()
+            current.title = proposal.title
+            current.description = proposal.description
+            current.proposal = proposal
+            current.chapter_count = proposal.estimated_chapters
+            current.status = BookStatus.DRAFT
+            current.updated_at = time.time()
+            if capture_kb_fingerprints:
+                try:
+                    from .kb_health import fingerprint_kbs
+
+                    if current.knowledge_bases:
+                        current.kb_fingerprints = fingerprint_kbs(current.knowledge_bases)
+                except Exception as exc:  # noqa: BLE001
+                    logger.debug(f"baseline fingerprint capture skipped: {exc}")
+            self._save_book_if_active(current, BookStatus.GENERATING_PROPOSAL)
+            self.storage.append_log(
+                book_id,
+                f"created (status=draft, title='{current.title}')",
+                op="create",
+            )
+            await bstream.book_event(
+                "proposal_ready",
+                {
+                    "book_id": book_id,
+                    "title": current.title,
+                    "proposal": proposal.model_dump(),
+                },
+                stage=STAGE_IDEATION,
+            )
+
+    async def _fail_proposal_generation(self, book_id: str, exc: Exception) -> None:
+        current = self.storage.load_book(book_id)
+        if current and current.status == BookStatus.GENERATING_PROPOSAL:
+            current.status = BookStatus.PROPOSAL_CANCELLED
+            metadata = dict(current.metadata or {})
+            metadata["generation_error"] = str(exc)[:400]
+            current.metadata = metadata
+            current.updated_at = time.time()
+            self.storage.save_book(current)
+        await BookStream(get_book_bus(book_id)).book_event(
+            "proposal_failed",
+            {"book_id": book_id, "reason": str(exc)[:400]},
+        )
+
+    @workspace_writer
+    @_with_book_sources
+    async def start_create_book(
+        self,
+        *,
+        user_intent: str,
+        source_refs: list[dict[str, Any]] | None = None,
+        chat_session_id: str = "",
+        chat_selections: list[dict[str, Any]] | None = None,
+        notebook_refs: list[dict[str, Any]] | None = None,
+        knowledge_bases: list[str] | None = None,
+        question_categories: list[int] | None = None,
+        question_entries: list[int] | None = None,
+        language: str = "en",
+        fallback_language: str = "en",
+        depth: str = BookDepth.STANDARD.value,
+    ) -> Book:
+        """Persist a generation shell immediately, then run ideation in the background."""
+        if not user_intent.strip():
+            raise ValueError("user_intent is required")
+        language = resolve_book_language(
+            user_intent=user_intent,
+            requested_language=language,
+            fallback_language=fallback_language,
+        )
+        book_inputs, ideation_ctx = await build_book_inputs(
+            user_intent=user_intent,
+            source_refs=source_refs,
+            chat_session_id=chat_session_id,
+            chat_selections=chat_selections,
+            notebook_refs=notebook_refs,
+            knowledge_bases=knowledge_bases,
+            question_categories=question_categories,
+            question_entries=question_entries,
+            language=language,
+        )
+        provisional_title = user_intent.strip()[:120] or "New book"
+        book = Book(
+            title=provisional_title,
+            description="",
+            status=BookStatus.GENERATING_PROPOSAL,
+            knowledge_bases=list(book_inputs.knowledge_bases),
+            language=language,
+            depth=_coerce_depth(depth),
+        )
+        self.storage.save_book(book)
+        self.storage.save_inputs(book.id, book_inputs)
+        self.storage.save_progress(Progress(book_id=book.id))
+        self.storage.append_log(book.id, "proposal generation started", op="create_start")
+
+        async def _run() -> None:
+            try:
+                await self._background_generate_proposal(
+                    book_id=book.id,
+                    ideation_ctx=ideation_ctx,
+                    language=language,
+                    capture_kb_fingerprints=True,
+                )
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                logger.error(f"start_create_book failed for {book.id}: {exc}", exc_info=True)
+                await self._fail_proposal_generation(book.id, exc)
+                raise
+
+        self._spawn_generation_task(book.id, _run())
+        return self.storage.load_book(book.id) or book
+
+    async def retry_proposal(self, book_id: str) -> Book:
+        book = self.storage.load_book(book_id)
+        if book is None:
+            raise ValueError(f"Book {book_id} not found")
+        if book.status != BookStatus.PROPOSAL_CANCELLED:
+            raise ValueError("Book is not waiting to retry proposal generation")
+        inputs = self.storage.load_inputs(book_id)
+        if inputs is None:
+            raise ValueError(f"No saved inputs for book {book_id}")
+        _inputs, ideation_ctx = await build_book_inputs(
+            user_intent=inputs.user_intent,
+            source_refs=list(inputs.source_refs),
+            chat_session_id=inputs.chat_session_id,
+            chat_selections=[s.model_dump() for s in inputs.chat_selections],
+            notebook_refs=[n.model_dump() for n in inputs.notebook_refs],
+            knowledge_bases=list(inputs.knowledge_bases),
+            question_categories=list(inputs.question_categories),
+            question_entries=list(inputs.question_entries),
+            language=inputs.language,
+        )
+        metadata = dict(book.metadata or {})
+        metadata.pop("generation_error", None)
+        metadata.pop("proposal_cancelled", None)
+        metadata.pop("proposal_interrupted", None)
+        book.metadata = metadata
+        book.status = BookStatus.GENERATING_PROPOSAL
+        book.updated_at = time.time()
+        self.storage.save_book(book)
+
+        async def _run() -> None:
+            try:
+                await self._background_generate_proposal(
+                    book_id=book_id,
+                    ideation_ctx=ideation_ctx,
+                    language=book.language,
+                    progress_message="Regenerating book proposal…",
+                )
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                await self._fail_proposal_generation(book_id, exc)
+                raise
+
+        self._spawn_generation_task(book_id, _run())
+        return self.storage.load_book(book_id) or book
+
+    async def start_confirm_proposal(
+        self,
+        *,
+        book_id: str,
+        edited_proposal: BookProposal | None = None,
+    ) -> Book:
+        book = self.storage.load_book(book_id)
+        if book is None:
+            raise ValueError(f"Book {book_id} not found")
+        if edited_proposal is not None:
+            book.proposal = edited_proposal
+            book.title = edited_proposal.title or book.title
+            book.description = edited_proposal.description or book.description
+        metadata = dict(book.metadata or {})
+        for key in ("spine_interrupted", "spine_error", "spine_cancelled"):
+            metadata.pop(key, None)
+        book.metadata = metadata
+        book.status = BookStatus.BUILDING_SPINE
+        book.updated_at = time.time()
+        self.storage.save_book(book)
+
+        @workspace_writer
+        async def _run() -> None:
+            try:
+                await self.confirm_proposal(
+                    book_id=book_id,
+                    edited_proposal=None,
+                    stream=get_book_bus(book_id),
+                    active_status=BookStatus.BUILDING_SPINE,
+                )
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                logger.error(f"start_confirm_proposal failed for {book_id}: {exc}", exc_info=True)
+                current = self.storage.load_book(book_id)
+                if current and current.status == BookStatus.BUILDING_SPINE:
+                    current.status = BookStatus.DRAFT
+                    metadata = dict(current.metadata or {})
+                    metadata["spine_error"] = str(exc)[:400]
+                    current.metadata = metadata
+                    current.updated_at = time.time()
+                    self.storage.save_book(current)
+                    await BookStream(get_book_bus(book_id)).book_event(
+                        "spine_failed",
+                        {"book_id": book_id, "reason": str(exc)[:400]},
+                    )
+                raise
+
+        self._spawn_generation_task(book_id, _run())
+        return self.storage.load_book(book_id) or book
+
+    async def cancel_generation(self, book_id: str) -> Book:
+        book = self.storage.load_book(book_id)
+        if book is None:
+            raise ValueError(f"Book {book_id} not found")
+        if book.status == BookStatus.GENERATING_PROPOSAL:
+            book.status = BookStatus.PROPOSAL_CANCELLED
+            metadata = dict(book.metadata or {})
+            metadata["proposal_cancelled"] = True
+            book.metadata = metadata
+        elif book.status == BookStatus.BUILDING_SPINE:
+            book.status = BookStatus.DRAFT
+            metadata = dict(book.metadata or {})
+            metadata["spine_cancelled"] = True
+            book.metadata = metadata
+        else:
+            raise ValueError("No background generation is active for this book")
+        book.updated_at = time.time()
+        self.storage.save_book(book)
+        task = self._generation_tasks.pop(book_id, None)
+        await self._await_task_cancel(task)
+        await BookStream(get_book_bus(book_id)).book_event(
+            "generation_cancelled",
+            {"book_id": book_id, "status": book.status.value},
+        )
+        return self.storage.load_book(book_id) or book
+
     # ── Stage 2: Spine ───────────────────────────────────────────────────
 
     @workspace_writer
@@ -563,6 +881,7 @@ class BookEngine:
         book_id: str,
         edited_proposal: BookProposal | None = None,
         stream: StreamBus | None = None,
+        active_status: BookStatus | None = None,
     ) -> tuple[Book, Spine]:
         """User confirms (and optionally edits) the proposal → run SpineAgent."""
         book = self.storage.load_book(book_id)
@@ -573,6 +892,12 @@ class BookEngine:
             book.proposal = edited_proposal
             book.title = edited_proposal.title or book.title
             book.description = edited_proposal.description or book.description
+
+        def _persist_book(target: Book) -> None:
+            if active_status is not None:
+                self._save_book_if_active(target, active_status)
+            else:
+                self.storage.save_book(target)
 
         bus = stream or get_book_bus(book_id)
         bstream = BookStream(bus)
@@ -635,7 +960,7 @@ class BookEngine:
                         error=str(exc),
                     ),
                 }
-                self.storage.save_book(book)
+                _persist_book(book)
                 self.storage.append_log(
                     book_id,
                     f"source exploration failed, spine built from the proposal alone: {exc}",
@@ -677,9 +1002,12 @@ class BookEngine:
                 )
 
             book.chapter_count = len(spine.chapters)
+            if active_status is not None:
+                self._save_spine_if_active(book.id, spine, expected_status=active_status)
+            else:
+                self.storage.save_spine(spine)
             book.status = BookStatus.SPINE_READY
-            self.storage.save_book(book)
-            self.storage.save_spine(spine)
+            _persist_book(book)
             self.storage.append_log(
                 book.id,
                 f"spine generated ({len(spine.chapters)} chapters, "

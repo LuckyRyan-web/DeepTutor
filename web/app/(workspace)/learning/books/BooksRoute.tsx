@@ -23,6 +23,8 @@ import type {
   Spine,
   LearningCapture,
 } from '@/lib/book-types'
+import { AsyncJobView } from '@/components/shared/AsyncJobView'
+import { buildBookActivity } from '@/lib/book-activity'
 import { RESET_BOOK_PROGRESS, emptyBookProgress, reduceBookEvent } from '@/lib/book-progress'
 import { bookEventKind, bookEventPageId, useBookStream } from '@/lib/use-book-stream'
 
@@ -47,7 +49,14 @@ import type { QuizAttemptArgs } from './components/blocks/QuizBlock'
  * in flight drew the (still empty) library first and jumped to the book when
  * it landed — a direct link or a refresh looked like a bad route (#1440).
  */
-type View = 'list' | 'opening' | 'creator' | 'spine' | 'reader'
+type View =
+  | 'list'
+  | 'opening'
+  | 'creator'
+  | 'generating'
+  | 'proposal_cancelled'
+  | 'spine'
+  | 'reader'
 
 // Blocks land one at a time during compilation. Coalescing a burst into a
 // single fetch keeps a page that is actively generating from issuing one
@@ -75,10 +84,22 @@ const PAGE_SCOPED_EVENTS = new Set([
 
 /** Events that change the book itself — chapter list, status, or both. */
 const BOOK_SCOPED_EVENTS = new Set([
+  'proposal_ready',
+  'proposal_failed',
   'spine_ready',
   'overview_ready',
   'book_ready',
   'compilation_paused',
+  'generation_cancelled',
+  'spine_failed',
+])
+
+const GENERATION_TRANSITION_EVENTS = new Set([
+  'proposal_ready',
+  'proposal_failed',
+  'spine_ready',
+  'generation_cancelled',
+  'spine_failed',
 ])
 
 export default function BookPage() {
@@ -125,6 +146,10 @@ function BookPageInner() {
   const [confirmingProposal, setConfirmingProposal] = useState(false)
   const [pendingProposal, setPendingProposal] = useState<BookProposal | null>(null)
   const [pendingBook, setPendingBook] = useState<Book | null>(null)
+  const [cancellingGeneration, setCancellingGeneration] = useState(false)
+  const [retryingProposal, setRetryingProposal] = useState(false)
+  const [creatorFlowMessage, setCreatorFlowMessage] = useState<string | null>(null)
+  const [generationClock, setGenerationClock] = useState(() => Date.now())
 
   // Spine-stage state
   const [confirmingSpine, setConfirmingSpine] = useState(false)
@@ -323,12 +348,65 @@ function BookPageInner() {
 
   // ── Live event handling ────────────────────────────────────────────
 
+  const applyGenerationTransition = useCallback(
+    async (kind: string) => {
+      if (!selectedBookId) return
+      const data = await loadBookDetail(selectedBookId)
+      revisionRef.current = data.book.revision
+      setDetail(data)
+      if (kind === 'proposal_ready') {
+        setPendingBook(data.book)
+        setPendingProposal(data.book.proposal)
+        setCreatorFlowMessage(null)
+        setView('creator')
+      } else if (kind === 'spine_ready') {
+        setPendingBook(data.book)
+        setPendingProposal(null)
+        setCreatorFlowMessage(null)
+        setView('spine')
+      } else if (kind === 'proposal_failed' || kind === 'generation_cancelled') {
+        if (data.book.status === 'proposal_cancelled') {
+          setPendingBook(data.book)
+          setView('proposal_cancelled')
+        } else if (data.book.status === 'draft' && data.book.proposal) {
+          setPendingBook(data.book)
+          setPendingProposal(data.book.proposal)
+          setCreatorFlowMessage(
+            data.book.metadata?.spine_cancelled
+              ? t('Outline generation was cancelled.')
+              : null
+          )
+          setView('creator')
+        }
+      } else if (kind === 'spine_failed') {
+        setPendingBook(data.book)
+        setPendingProposal(data.book.proposal)
+        const reason =
+          typeof data.book.metadata?.spine_error === 'string'
+            ? data.book.metadata.spine_error
+            : ''
+        setCreatorFlowMessage(
+          reason
+            ? t('Could not build outline: {{message}}', { message: reason })
+            : t('Could not build outline.')
+        )
+        setView('creator')
+      }
+      await refreshBooks()
+    },
+    [loadBookDetail, refreshBooks, selectedBookId, t]
+  )
+
   const handleBookEvent = useCallback(
     (event: BookWsEvent) => {
       dispatchProgress(event)
 
       const kind = bookEventKind(event)
       const pageId = bookEventPageId(event)
+
+      if (GENERATION_TRANSITION_EVENTS.has(kind)) {
+        void applyGenerationTransition(kind)
+      }
 
       // Page-scoped: refetch just that chapter. Refetching the whole book on
       // every block was the single most expensive thing this screen did.
@@ -348,18 +426,68 @@ function BookPageInner() {
       // BookPausedBanner renders it from `book.status`, which the refresh
       // above has just brought up to date.
     },
-    [scheduleBookRefresh, schedulePageRefresh]
+    [applyGenerationTransition, scheduleBookRefresh, schedulePageRefresh]
   )
+
+  const activeGenerationBook = detail?.book || pendingBook
+  const generationActivity = useMemo(
+    () =>
+      buildBookActivity({
+        book: activeGenerationBook,
+        pages: detail?.pages || [],
+        spine: detail?.spine,
+        generation: detail?.generation,
+        progress,
+        t,
+      }),
+    [activeGenerationBook, detail?.generation, detail?.pages, detail?.spine, progress, t]
+  )
+
+  useEffect(() => {
+    if (view !== 'generating') return undefined
+    const id = window.setInterval(() => setGenerationClock(Date.now()), 1000)
+    return () => window.clearInterval(id)
+  }, [view])
+
+  const generationRunStartMs =
+    generationActivity.runStartedAt ||
+    (activeGenerationBook?.updated_at ? activeGenerationBook.updated_at * 1000 : 0)
+
+  const generationElapsedSec = generationRunStartMs
+    ? Math.max(0, Math.floor((generationClock - generationRunStartMs) / 1000))
+    : 0
+
+  useEffect(() => {
+    if (view !== 'generating' || !selectedBookId) return undefined
+    const id = window.setInterval(() => {
+      void loadBookDetail(selectedBookId).then(data => {
+        const status = data.book.status
+        if (status === 'generating_proposal' || status === 'building_spine') {
+          setDetail(data)
+          setPendingBook(data.book)
+          return
+        }
+        if (status === 'proposal_cancelled') {
+          void applyGenerationTransition('proposal_failed')
+        } else if (status === 'spine_ready') {
+          void applyGenerationTransition('spine_ready')
+        } else if (status === 'draft' && data.book.proposal) {
+          if (data.book.metadata?.spine_error) {
+            void applyGenerationTransition('spine_failed')
+          } else if (data.book.metadata?.generation_error) {
+            void applyGenerationTransition('proposal_failed')
+          } else {
+            void applyGenerationTransition('proposal_ready')
+          }
+        }
+      })
+    }, 5000)
+    return () => window.clearInterval(id)
+  }, [applyGenerationTransition, loadBookDetail, selectedBookId, view])
 
   // One connection per open book, independent of any action in flight —
   // background compilation keeps streaming long after the call that queued it.
   useBookStream(selectedBookId, handleBookEvent)
-
-  // Ideation runs before the book exists, so it has no stream of its own to
-  // subscribe to; those events arrive on the creating socket instead.
-  const handleCreationEvent = useCallback((event: BookWsEvent) => {
-    dispatchProgress(event)
-  }, [])
 
   // ── Selectors ──────────────────────────────────────────────────────
 
@@ -433,6 +561,24 @@ function BookPageInner() {
         p => p.status !== 'pending' || (p.block_count ?? p.blocks.length) > 0
       )
       const canEdit = data.book.can_edit !== false
+      if (canEdit && data.book.status === 'generating_proposal') {
+        setPendingBook(data.book)
+        setDetail(data)
+        setView('generating')
+        return
+      }
+      if (canEdit && data.book.status === 'building_spine') {
+        setPendingBook(data.book)
+        setDetail(data)
+        setView('generating')
+        return
+      }
+      if (canEdit && data.book.status === 'proposal_cancelled') {
+        setPendingBook(data.book)
+        setDetail(data)
+        setView('proposal_cancelled')
+        return
+      }
       if (canEdit && data.book.status === 'draft' && data.book.proposal) {
         setPendingBook(data.book)
         setPendingProposal(data.book.proposal)
@@ -573,12 +719,15 @@ function BookPageInner() {
     depth: BookDepth
   }) => {
     setCreating(true)
+    setCreatorFlowMessage(null)
     try {
-      const result = await bookApi.create(payload, handleCreationEvent)
+      const result = await bookApi.startCreateBook(payload)
       setPendingBook(result.book)
-      setPendingProposal(result.proposal)
+      setPendingProposal(null)
       setSelectedBookId(result.book.id)
       router.push(bookRoute(result.book.id))
+      setDetail(await loadBookDetail(result.book.id))
+      setView('generating')
       await refreshBooks()
     } finally {
       setCreating(false)
@@ -588,18 +737,63 @@ function BookPageInner() {
   const handleConfirmProposal = async (edited: BookProposal) => {
     if (!pendingBook || pendingBook.can_edit === false) return
     setConfirmingProposal(true)
+    setCreatorFlowMessage(null)
     try {
-      // No per-action event callback: the book now has a stream of its own,
-      // and `useBookStream` is already listening. Passing one too would feed
-      // the timeline every event twice.
-      const result = await bookApi.confirmProposal(pendingBook.id, edited, pendingBook.revision)
+      const result = await bookApi.startConfirmProposal(
+        pendingBook.id,
+        edited,
+        pendingBook.revision
+      )
+      applyBookRevision(result.book_revision)
       setPendingBook(result.book)
-      setPendingProposal(null)
-      await loadBookDetail(result.book.id)
-      setView('spine')
+      setPendingProposal(edited)
+      setDetail(await loadBookDetail(result.book.id))
+      setView('generating')
       await refreshBooks()
     } finally {
       setConfirmingProposal(false)
+    }
+  }
+
+  const handleCancelGeneration = async () => {
+    const bookId = detail?.book.id || pendingBook?.id
+    if (!bookId) return
+    setCancellingGeneration(true)
+    try {
+      const result = await bookApi.cancelGeneration(bookId)
+      await applyGenerationTransition('generation_cancelled')
+      setPendingBook(result.book)
+    } catch (err) {
+      const msg = bookErrorMessage(err, t)
+      notify(t('Could not cancel: {{message}}', { message: msg }), {
+        tone: 'error',
+        durationMs: 8000,
+      })
+    } finally {
+      setCancellingGeneration(false)
+    }
+  }
+
+  const handleRetryProposal = async () => {
+    const bookId = detail?.book.id || pendingBook?.id
+    if (!bookId) return
+    setRetryingProposal(true)
+    setCreatorFlowMessage(null)
+    try {
+      const result = await bookApi.retryProposal(bookId)
+      setPendingBook(result.book)
+      setPendingProposal(null)
+      setDetail(await loadBookDetail(bookId))
+      setView('generating')
+      await refreshBooks()
+    } catch (err) {
+      const msg = bookErrorMessage(err, t)
+      notify(t('Could not retry: {{message}}', { message: msg }), {
+        tone: 'error',
+        durationMs: 8000,
+      })
+    } finally {
+      setRetryingProposal(false)
     }
   }
 
@@ -1012,8 +1206,12 @@ function BookPageInner() {
 
   // A client-side route change may arrive before the next book's detail.
   // Keep the previous reader, sidebar, and activity out of the new URL.
-  const displayView = requestedBookId && (selectedBookId !== requestedBookId || detail?.book.id !== requestedBookId)
-    ? 'opening' : view
+  const bookRouteReady =
+    selectedBookId === requestedBookId &&
+    (detail?.book.id === requestedBookId ||
+      pendingBook?.id === requestedBookId)
+  const displayView =
+    requestedBookId && !bookRouteReady ? 'opening' : view
 
   const openBook = detail?.book || pendingBook || null
   return (
@@ -1025,7 +1223,11 @@ function BookPageInner() {
         </div>
       )}
       <div className="flex min-h-0 min-w-0 flex-1">
-      {displayView !== 'list' && displayView !== 'creator' && displayView !== 'opening' && (
+      {displayView !== 'list' &&
+        displayView !== 'creator' &&
+        displayView !== 'opening' &&
+        displayView !== 'generating' &&
+        displayView !== 'proposal_cancelled' && (
         <BookSidebar
           book={detail?.book || pendingBook || null}
           onBackToLibrary={() => void handleSelectBook(null)}
@@ -1047,7 +1249,10 @@ function BookPageInner() {
             two readouts disagreed about what to show. Fixed slot above the
             view: it changes height only when the reader asks it to. */}
         <div className="flex min-w-0 flex-1 flex-col overflow-hidden">
-          {displayView !== 'list' && displayView !== 'opening' && (
+          {displayView !== 'list' &&
+            displayView !== 'opening' &&
+            displayView !== 'generating' &&
+            displayView !== 'proposal_cancelled' && (
             <BookGenerationActivity
               book={detail?.book || pendingBook || null}
               pages={detail?.pages || []}
@@ -1086,8 +1291,88 @@ function BookPageInner() {
             />
           )}
 
+          {displayView === 'generating' && activeGenerationBook && (
+            <div className="h-full overflow-y-auto [scrollbar-gutter:stable]">
+              <AsyncJobView
+                title={
+                  activeGenerationBook.status === 'building_spine'
+                    ? t('Building book outline')
+                    : t('Generating book proposal')
+                }
+                description={activeGenerationBook.title || t('Untitled book')}
+                stage={generationActivity.label}
+                elapsedSec={generationElapsedSec}
+                onCancel={() => void handleCancelGeneration()}
+                cancelling={cancellingGeneration}
+                refreshHint={t(
+                  'Running in the background — safe to refresh or leave this page.'
+                )}
+              />
+            </div>
+          )}
+
+          {displayView === 'proposal_cancelled' && pendingBook && (
+            <div className="flex h-full flex-col overflow-y-auto p-6 [scrollbar-gutter:stable]">
+              <button
+                type="button"
+                onClick={() => void handleSelectBook(null)}
+                className="dt-section-back mb-4 inline-flex items-center gap-1.5 text-xs text-muted-foreground hover:text-foreground"
+              >
+                <ArrowLeft size={14} />
+                {t('All books')}
+              </button>
+              <div className="mx-auto flex w-full max-w-lg flex-col gap-4 rounded-2xl border border-[var(--border)] bg-[var(--card)] p-6 shadow-xs">
+                <h2 className="text-base font-semibold text-[var(--foreground)]">
+                  {pendingBook.metadata?.proposal_interrupted
+                    ? t('Proposal generation was interrupted')
+                    : t('Proposal generation was cancelled')}
+                </h2>
+                <p className="text-sm text-[var(--muted-foreground)]">
+                  {pendingBook.metadata?.proposal_interrupted
+                    ? t(
+                        'The server restarted while your proposal was generating. Your inputs were saved — you can regenerate the proposal.'
+                      )
+                    : t(
+                        'Proposal generation stopped before it finished. Your inputs were saved — you can regenerate or delete this book.'
+                      )}
+                </p>
+                {typeof pendingBook.metadata?.generation_error === 'string' &&
+                  pendingBook.metadata.generation_error && (
+                    <p className="rounded-lg border border-rose-500/30 bg-rose-500/10 px-3 py-2 text-xs text-rose-700 dark:text-rose-300">
+                      {pendingBook.metadata.generation_error}
+                    </p>
+                  )}
+                <div className="flex flex-wrap gap-2">
+                  <button
+                    type="button"
+                    disabled={retryingProposal}
+                    onClick={() => void handleRetryProposal()}
+                    className="inline-flex items-center gap-1.5 rounded-lg bg-[var(--primary)] px-4 py-2 text-xs font-semibold text-[var(--primary-foreground)] disabled:opacity-50"
+                  >
+                    {retryingProposal && <Loader2 className="h-3.5 w-3.5 animate-spin" />}
+                    {t('Regenerate with saved inputs')}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => void handleDeleteBook(pendingBook.id)}
+                    className="rounded-lg border border-[var(--border)] px-4 py-2 text-xs font-medium text-[var(--foreground)] hover:bg-[var(--accent)]"
+                  >
+                    {t('Delete book')}
+                  </button>
+                </div>
+              </div>
+            </div>
+          )}
+
           {displayView === 'creator' && (
             <div className="h-full overflow-y-auto [scrollbar-gutter:stable]">
+              {creatorFlowMessage && (
+                <div className="mx-auto max-w-3xl px-4 pt-4">
+                  <div className="rounded-lg border border-amber-500/30 bg-amber-500/10 px-3 py-2 text-xs text-amber-900 dark:text-amber-100">
+                    {creatorFlowMessage}
+                  </div>
+                </div>
+              )}
               <BookCreator
                 back={<button type="button" onClick={() => void handleSelectBook(null)} className="dt-section-back inline-flex items-center gap-1.5 text-xs text-muted-foreground hover:text-foreground"><ArrowLeft size={14} />{t('All books')}</button>}
                 book={pendingBook}

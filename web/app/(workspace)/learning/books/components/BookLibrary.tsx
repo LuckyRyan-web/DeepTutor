@@ -31,6 +31,21 @@ import { formatRelativeTime } from '@/lib/relative-time'
 import Tooltip from '@/shared/ui/Tooltip'
 
 const STATUS_STYLES: Record<BookStatus, { label: string; className: string; dot: string }> = {
+  generating_proposal: {
+    label: 'Generating proposal',
+    className: 'bg-violet-50 text-violet-700 dark:bg-violet-500/10 dark:text-violet-300',
+    dot: 'bg-violet-500 animate-pulse',
+  },
+  building_spine: {
+    label: 'Building outline',
+    className: 'bg-sky-50 text-sky-700 dark:bg-sky-500/10 dark:text-sky-300',
+    dot: 'bg-sky-500 animate-pulse',
+  },
+  proposal_cancelled: {
+    label: 'Proposal cancelled',
+    className: 'bg-amber-50 text-amber-800 dark:bg-amber-500/10 dark:text-amber-200',
+    dot: 'bg-amber-500',
+  },
   draft: {
     label: 'Draft',
     className: 'bg-amber-50 text-amber-700 dark:bg-amber-500/10 dark:text-amber-300',
@@ -111,7 +126,9 @@ export default function BookLibrary({
         b.status === 'compiling' ||
         b.status === 'paused' ||
         b.status === 'spine_ready' ||
-        b.status === 'draft'
+        b.status === 'draft' ||
+        b.status === 'generating_proposal' ||
+        b.status === 'building_spine'
     ).length
     const chapters = books.reduce((acc, b) => acc + (b.chapter_count || 0), 0)
     return { total, ready, inProgress, chapters }
@@ -282,8 +299,10 @@ export default function BookLibrary({
                       <LearningCardContent
                         title={book.title || t('Untitled book')}
                         subtitle={
-                          book.description ||
-                          t('No description yet. Open the book to view its outline.')
+                          book.status === 'proposal_cancelled'
+                            ? t('Proposal generation stopped — open to retry or delete.')
+                            : book.description ||
+                              t('No description yet. Open the book to view its outline.')
                         }
                         icon={<BookOpen size={19} />}
                         progress={(book.reading?.percent ?? 0) / 100}

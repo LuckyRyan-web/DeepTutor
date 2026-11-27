@@ -6,6 +6,7 @@ import { useRouter } from "next/navigation";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 
+import { waitForAsyncJob } from "@/lib/async-jobs-api";
 import { useReading } from "@/context/ReadingContext";
 import { useChatStateAdapter } from "@/features/chat/ChatStateAdapter";
 import {
@@ -485,10 +486,14 @@ export function useReadingWorkspace(
       if (!workspace) return;
       try {
         setNotice(t("Building Mastery Path…"));
-        await generateMasteryPathFromReading(
+        const { job } = await generateMasteryPathFromReading(
           workspace.workspace_id,
           bookId.trim(),
         );
+        const finished = await waitForAsyncJob(job.job_id);
+        if (finished.status !== "succeeded") {
+          throw new Error(finished.error || t("Mastery Path creation failed."));
+        }
         setNotice(t("Mastery Path created. Open Learning Space to begin."));
       } catch (caught) {
         setNotice(

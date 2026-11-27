@@ -1,5 +1,6 @@
 import { activeWorkspaceId, scopedUrl } from "@/lib/workspace-scope";
 import type { LearningOrigin } from "@/lib/learning-library";
+import type { AsyncJob } from "@/lib/async-jobs-api";
 import { apiFetch, apiUrl } from "@/lib/api";
 
 const BASE = "/api/reading";
@@ -471,8 +472,8 @@ export async function generateMasteryPathFromReading(
   workspaceId: string,
   bookId: string,
   materialIds: string[] = [],
-): Promise<Record<string, unknown>> {
-  return unwrap(
+): Promise<{ job: AsyncJob }> {
+  return (await unwrap(
     await apiFetch(
       apiUrl(
         `/api/mastery-paths/progress/${encodeURIComponent(bookId)}/generate-from-reading`,
@@ -486,5 +487,5 @@ export async function generateMasteryPathFromReading(
         }),
       },
     ),
-  );
+  )) as { job: AsyncJob };
 }

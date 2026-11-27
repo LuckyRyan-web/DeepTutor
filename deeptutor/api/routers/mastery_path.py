@@ -36,7 +36,8 @@ from deeptutor.learning.objective_relations import (
     normalize_refs,
 )
 from deeptutor.learning.service import LearningService
-from deeptutor.learning.storage import LearningStore
+from deeptutor.learning.storage import JobCancelledError, LearningStore
+from deeptutor.services.async_jobs import get_async_job_service
 from deeptutor.learning.topic_generation import MAX_MODULE_LIMIT
 from deeptutor.services.settings.interface_settings import get_response_language
 from deeptutor.utils.json_parser import parse_json_response
@@ -104,6 +105,71 @@ def _validate_runnable_modules(modules: list[LearningModule], *, status_code: in
                 status_code=status_code,
                 detail=f"Module {mod.id!r} must contain at least one knowledge point",
             )
+
+
+async def _replace_modules_for_path_fenced(
+    store: LearningStore,
+    book_id: str,
+    modules: list[LearningModule],
+    job_id: str,
+) -> LearningProgress:
+    service = LearningService(store)
+
+    def _commit(tx: Any) -> None:
+        if tx.is_job_cancelled(job_id):
+            raise JobCancelledError(f"Job {job_id} was cancelled before committing modules")
+        service._replace_module_set(tx, modules)
+
+    progress, _ = await asyncio.to_thread(store.mutate, book_id, _commit, create=True)
+    return progress
+
+
+def _notebook_modules_from_llm(
+    book_id: str,
+    data: dict[str, Any],
+    language: str,
+) -> list[LearningModule]:
+    modules_raw = data.get("modules", [])
+    if not isinstance(modules_raw, list):
+        raise HTTPException(
+            status_code=502, detail="LLM returned invalid structure: modules is not a list"
+        )
+    _ALLOWED_KP_TYPES = {"memory", "concept", "procedure", "design"}
+    modules: list[LearningModule] = []
+    for i, m in enumerate(modules_raw):
+        if not isinstance(m, dict) or "name" not in m:
+            continue
+        fallback_name = learning_prompts.default_module_name(language, i + 1)
+        module_name = str(m.get("name") or fallback_name).strip()[:200] or fallback_name
+        kps = []
+        for j, kp in enumerate(m.get("knowledge_points", [])):
+            if not isinstance(kp, dict) or "name" not in kp:
+                continue
+            kp_name = str(kp["name"]).strip()[:200]
+            if len(kp_name) < 2:
+                continue
+            kp_type = str(kp.get("type", "concept")).strip()
+            if kp_type not in _ALLOWED_KP_TYPES:
+                kp_type = "concept"
+            kps.append(
+                KnowledgePoint(
+                    id=f"{book_id}_nb{i}_kp{j}",
+                    name=kp_name,
+                    type=KnowledgeType(kp_type),
+                    module_id=f"{book_id}_nb{i}",
+                )
+            )
+        modules.append(
+            LearningModule(
+                id=f"{book_id}_nb{i}",
+                name=module_name,
+                order=i,
+                pass_threshold=0.7,
+                knowledge_points=kps,
+            )
+        )
+    _validate_runnable_modules(modules, status_code=502)
+    return modules
 
 
 async def _cancel_active_learning_turn(book_id: str) -> None:
@@ -1436,7 +1502,7 @@ class GenerateFromReadingRequest(BaseModel):
     material_ids: list[str] = Field(default_factory=list, max_length=20)
 
 
-@router.post("/progress/{book_id}/generate-from-notebook")
+@router.post("/progress/{book_id}/generate-from-notebook", status_code=202)
 async def generate_from_notebook(book_id: str, body: GenerateFromNotebookRequest):
     _validate_book_id(book_id)
     if not body.records:
@@ -1451,73 +1517,49 @@ async def generate_from_notebook(book_id: str, body: GenerateFromNotebookRequest
         for r in body.records[:20]
     ]
     records_json = json.dumps(records_data, ensure_ascii=False)
-    from deeptutor.services.llm import complete
-
     language = get_response_language()
-    system_prompt, prompt = learning_prompts.notebook_generation_prompts(language, records_json)
-    response = await complete(prompt=prompt, system_prompt=system_prompt)
-    # LLMs commonly fence/slightly-malform JSON; use the shared fence-stripping
-    # repair parser instead of bare json.loads so the common case isn't a 502.
-    data = parse_json_response(response, fallback=None)
-    if not isinstance(data, dict):
-        raise HTTPException(status_code=502, detail="LLM returned invalid JSON")
+    store = LearningStore()
+    scope_key = f"mastery:generate_outline:{book_id}"
+    jobs = get_async_job_service()
 
-    modules_raw = data.get("modules", [])
-    if not isinstance(modules_raw, list):
-        raise HTTPException(
-            status_code=502, detail="LLM returned invalid structure: modules is not a list"
-        )
-    _ALLOWED_KP_TYPES = {"memory", "concept", "procedure", "design"}
-    modules = []
-    for i, m in enumerate(modules_raw):
-        if not isinstance(m, dict) or "name" not in m:
-            continue
-        fallback_name = learning_prompts.default_module_name(language, i + 1)
-        module_name = str(m.get("name") or fallback_name).strip()[:200] or fallback_name
-        kps = []
-        for j, kp in enumerate(m.get("knowledge_points", [])):
-            if not isinstance(kp, dict) or "name" not in kp:
-                continue
-            kp_name = str(kp["name"]).strip()[:200]
-            if len(kp_name) < 2:
-                continue
-            kp_type = str(kp.get("type", "concept")).strip()
-            if kp_type not in _ALLOWED_KP_TYPES:
-                kp_type = "concept"
-            kps.append(
-                KnowledgePoint(
-                    id=f"{book_id}_nb{i}_kp{j}",
-                    name=kp_name,
-                    type=KnowledgeType(kp_type),
-                    module_id=f"{book_id}_nb{i}",
+    def _on_cancel(job_id: str) -> None:
+        store.mark_job_cancelled(job_id, book_id)
+
+    async def _runner(job_id: str) -> dict[str, Any]:
+        from deeptutor.services.llm import complete
+
+        try:
+            async with _exclusive_path_mutation(book_id):
+                await asyncio.to_thread(jobs.update_stage, job_id, "llm_outline")
+                system_prompt, prompt = learning_prompts.notebook_generation_prompts(
+                    language, records_json
                 )
-            )
-        modules.append(
-            LearningModule(
-                id=f"{book_id}_nb{i}",
-                name=module_name,
-                order=i,
-                pass_threshold=0.7,
-                knowledge_points=kps,
-            )
-        )
-    _validate_runnable_modules(modules, status_code=502)
-    async with _exclusive_path_mutation(book_id):
-        service = get_learning_service()
-        progress = await asyncio.to_thread(service.replace_modules_for_path, book_id, modules)
-    return {
-        "status": "ok",
-        "module_count": len(modules),
-        "modules": [m.model_dump() for m in modules],
-        "path_revision": progress.version,
-    }
+                response = await complete(prompt=prompt, system_prompt=system_prompt)
+                data = parse_json_response(response, fallback=None)
+                if not isinstance(data, dict):
+                    raise ValueError("LLM returned invalid JSON")
+                modules = _notebook_modules_from_llm(book_id, data, language)
+                await asyncio.to_thread(jobs.update_stage, job_id, "commit_outline")
+                progress = await _replace_modules_for_path_fenced(store, book_id, modules, job_id)
+                return {
+                    "status": "ok",
+                    "module_count": len(modules),
+                    "modules": [m.model_dump() for m in modules],
+                    "path_revision": progress.version,
+                }
+        except JobCancelledError:
+            raise asyncio.CancelledError() from None
+
+    job = jobs.start_job(scope_key, "mastery_generate_outline", _runner, on_cancel=_on_cancel)
+    return {"job": job}
 
 
-@router.post("/progress/{book_id}/generate-from-reading")
+@router.post("/progress/{book_id}/generate-from-reading", status_code=202)
 async def generate_from_reading(book_id: str, body: GenerateFromReadingRequest):
     """Create a mastery curriculum from a private reading workspace."""
     from deeptutor.reading.knowledge_capture import mastery_source_records
 
+    _validate_book_id(book_id)
     try:
         records = await asyncio.to_thread(
             mastery_source_records,
@@ -1530,6 +1572,8 @@ async def generate_from_reading(book_id: str, body: GenerateFromReadingRequest):
         if isinstance(exc, ReadingError):
             raise HTTPException(status_code=400, detail=str(exc)) from exc
         raise
+    if not records:
+        raise HTTPException(status_code=400, detail="No records provided")
     return await generate_from_notebook(
         book_id,
         GenerateFromNotebookRequest(
@@ -1830,7 +1874,8 @@ async def get_tutor_diagnosis_route(path_id: str):
             **diag,
             "pending_ask": normalize_diag_ask(diag["pending_ask"], language=get_response_language()),
         }
-    return {"diagnosis": diag}
+    active_job = get_async_job_service().get_active_job(f"tutor:diagnose_build:{path_id}")
+    return {"diagnosis": diag, "active_job": active_job}
 
 
 @router.post("/topics/{path_id}/tutor/diagnose/step")
@@ -1857,28 +1902,49 @@ async def step_tutor_diagnosis_route(path_id: str, body: TutorDiagnoseStepReques
         raise HTTPException(status_code=502, detail=f"摸底失败: {exc}") from exc
 
 
-@router.post("/topics/{path_id}/tutor/diagnose/build")
+@router.post("/topics/{path_id}/tutor/diagnose/build", status_code=202)
 async def build_tutor_roadmap_route(path_id: str, body: TutorDiagnoseBuildRequest):
     _validate_book_id(path_id)
     from deeptutor.learning.tutor_diagnose import build_roadmap_from_diagnosis
 
     store = LearningStore()
+    progress = await asyncio.to_thread(store.load, path_id)
+    if progress is None:
+        raise HTTPException(status_code=404, detail=f"Mastery path {path_id!r} not found")
+
+    language = get_response_language()
+    scope_key = f"tutor:diagnose_build:{path_id}"
+    jobs = get_async_job_service()
+
+    def _on_cancel(job_id: str) -> None:
+        store.mark_job_cancelled(job_id, path_id)
+
+    async def _stage(job_id: str, stage: str) -> None:
+        await asyncio.to_thread(jobs.update_stage, job_id, stage)
+
+    async def _runner(job_id: str) -> dict[str, Any]:
+        try:
+            async with _exclusive_path_mutation(path_id):
+                built = await build_roadmap_from_diagnosis(
+                    store,
+                    path_id,
+                    diag_id=body.diag_id,
+                    language=language,
+                    job_id=job_id,
+                    on_stage=lambda stage: _stage(job_id, stage),
+                )
+                topic = await asyncio.to_thread(_topic_payload, store, path_id)
+                return {**built, "topic": topic}
+        except JobCancelledError:
+            raise asyncio.CancelledError() from None
+
     try:
-        async with _exclusive_path_mutation(path_id):
-            built = await build_roadmap_from_diagnosis(
-                store,
-                path_id,
-                diag_id=body.diag_id,
-                language=get_response_language(),
-            )
-        topic = await asyncio.to_thread(_topic_payload, store, path_id)
-        return {**built, "topic": topic}
+        job = jobs.start_job(scope_key, "tutor_diagnose_build", _runner, on_cancel=_on_cancel)
     except KeyError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
-    except Exception as exc:
-        raise HTTPException(status_code=502, detail=f"路线图生成失败: {exc}") from exc
+    return {"job": job}
 
 
 @router.get("/topics/{path_id}/tutor/notes")

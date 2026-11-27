@@ -27,7 +27,10 @@ from pydantic import BaseModel, ConfigDict, Field
 
 
 class BookStatus(str, Enum):
+    GENERATING_PROPOSAL = "generating_proposal"  # ideation running in background
+    PROPOSAL_CANCELLED = "proposal_cancelled"  # proposal generation stopped; inputs kept
     DRAFT = "draft"  # ideation only, no spine yet
+    BUILDING_SPINE = "building_spine"  # spine pipeline running in background
     SPINE_READY = "spine_ready"  # spine confirmed, compilation pending
     COMPILING = "compiling"
     # Compilation was stopped by the user or by the provider-failure breaker.

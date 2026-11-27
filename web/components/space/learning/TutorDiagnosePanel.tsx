@@ -11,6 +11,8 @@ import {
   Sparkles,
 } from "lucide-react";
 
+import { AsyncJobView } from "@/components/shared/AsyncJobView";
+import { useAsyncJob } from "@/hooks/useAsyncJob";
 import type { MasteryTopic } from "@/lib/learning-api";
 import { masteryTopicRoute } from "@/lib/learning-routes";
 import {
@@ -35,8 +37,30 @@ export function TutorDiagnosePanel({
   const [diag, setDiag] = useState<TutorDiagnosis | null>(null);
   const [loading, setLoading] = useState(true);
   const [stepping, setStepping] = useState(false);
-  const [building, setBuilding] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const buildScopeKey = `tutor:diagnose_build:${pathId}`;
+  const {
+    job: buildJob,
+    isRunning: building,
+    isCancelling,
+    elapsedSec,
+    attachJob,
+    cancel: cancelBuildJob,
+    clearError: clearJobError,
+  } = useAsyncJob(buildScopeKey, {
+    onSucceeded: (job) => {
+      const payload = job.result as { topic?: MasteryTopic } | null;
+      if (payload?.topic) {
+        onRoadmapBuilt(payload.topic);
+      }
+    },
+    onFailed: (job) => {
+      setError(job.error || t("Failed to build DAG roadmap."));
+    },
+    onCancelled: () => {
+      setError(t("Roadmap generation was cancelled."));
+    },
+  });
 
   const [tab, setTab] = useState(0);
   const [selected, setSelected] = useState<string[]>([]);
@@ -67,6 +91,10 @@ export function TutorDiagnosePanel({
           setDiag(started.diagnosis);
           syncInputsForPending(started.diagnosis.pending_ask ?? []);
         }
+        const activeFromDiagnose = res.active_job ?? null;
+        if (activeFromDiagnose) {
+          attachJob(activeFromDiagnose);
+        }
       } catch (err) {
         if (!active) return;
         setError(
@@ -79,7 +107,7 @@ export function TutorDiagnosePanel({
     return () => {
       active = false;
     };
-  }, [pathId, syncInputsForPending, t]);
+  }, [attachJob, pathId, syncInputsForPending, t]);
 
   const ask = diag?.pending_ask ?? [];
   const activeQuestion = ask[tab];
@@ -134,19 +162,35 @@ export function TutorDiagnosePanel({
   };
 
   const handleBuildRoadmap = async () => {
-    setBuilding(true);
     setError(null);
+    clearJobError();
     try {
       const res = await buildTutorRoadmap(pathId, diag?.diag_id);
-      onRoadmapBuilt(res.topic);
+      attachJob(res.job);
     } catch (err) {
       setError(
         err instanceof Error ? err.message : t("Failed to build DAG roadmap."),
       );
-    } finally {
-      setBuilding(false);
     }
   };
+
+  const stageLabel =
+    buildJob?.stage === "llm_roadmap"
+      ? t("Generating personalized DAG roadmap…")
+      : buildJob?.stage || t("Building personalized DAG roadmap…");
+
+  if (building) {
+    return (
+      <AsyncJobView
+        title={t("Building Personalized DAG Roadmap")}
+        stage={stageLabel}
+        startedAt={buildJob?.created_at}
+        elapsedSec={elapsedSec}
+        onCancel={() => void cancelBuildJob()}
+        cancelling={isCancelling}
+      />
+    );
+  }
 
   if (loading) {
     return (

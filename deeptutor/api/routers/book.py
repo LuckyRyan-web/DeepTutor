@@ -596,6 +596,7 @@ async def list_books() -> dict[str, Any]:
     def _collect() -> list[dict[str, Any]]:
         books: list[dict[str, Any]] = []
         for book, resolved in accessible_books():
+            book = resolved.engine.reconcile_stale_generation(book)
             data = _book_payload(book, resolved)
             # Lets the library card say "continue reading" and show how far in
             # the reader is, instead of treating every book as untouched.
@@ -746,6 +747,7 @@ async def get_book(book_id: str, include_blocks: bool = True) -> dict[str, Any]:
     book = engine.load_book(book_id)
     if book is None:
         raise HTTPException(status_code=404, detail="Book not found")
+    book = engine.reconcile_stale_generation(book)
 
     # Opening a book is the correctly-scoped moment to notice that its
     # compilation died with a previous process and pick it back up.
@@ -807,6 +809,37 @@ async def delete_book(book_id: str) -> dict[str, Any]:
     return {"deleted": True, "book_id": book_id}
 
 
+@router.post("/books/start", status_code=202)
+async def start_create_book(req: CreateBookRequest) -> dict[str, Any]:
+    """Stage 1 async: persist book shell, run ideation in the background."""
+    if not req.user_intent.strip():
+        raise HTTPException(status_code=400, detail="user_intent is required")
+    if not can_create_book():
+        raise HTTPException(status_code=403, detail="Book creation is not allowed")
+    engine = get_book_engine()
+    try:
+        book = await engine.start_create_book(
+            user_intent=req.user_intent,
+            source_refs=req.source_refs,
+            chat_session_id=req.chat_session_id,
+            chat_selections=req.chat_selections,
+            notebook_refs=req.notebook_refs,
+            knowledge_bases=req.knowledge_bases,
+            question_categories=req.question_categories,
+            question_entries=req.question_entries,
+            language=req.language,
+            fallback_language=req.fallback_language,
+            depth=req.depth,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except Exception as exc:  # noqa: BLE001
+        logger.error(f"start_create_book failed: {exc}", exc_info=True)
+        raise HTTPException(status_code=500, detail=str(exc)) from exc
+    resolved = resolve_book(book.id)
+    return {"book": _book_payload(book, resolved)}
+
+
 @router.post("/books")
 async def create_book(req: CreateBookRequest) -> dict[str, Any]:
     """Stage 1: capture inputs + run IdeationAgent."""
@@ -836,6 +869,59 @@ async def create_book(req: CreateBookRequest) -> dict[str, Any]:
         "book": book.model_dump(mode="json"),
         "proposal": proposal.model_dump(mode="json"),
     }
+
+
+@router.post("/books/{book_id}/confirm-proposal/start", status_code=202)
+async def start_confirm_proposal_route(book_id: str, req: ConfirmProposalRequest) -> dict[str, Any]:
+    if req.book_id and req.book_id != book_id:
+        raise HTTPException(status_code=400, detail="book_id mismatch")
+    resolved = _resolve_book_or_404(book_id, edit=True)
+    engine = resolved.engine
+    revision = _claim_content_mutation(
+        resolved,
+        book_id,
+        req.expected_revision,
+        "confirm_proposal_start",
+    )
+    edited: BookProposal | None = None
+    if req.proposal:
+        try:
+            edited = BookProposal.model_validate(req.proposal)
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail=f"Invalid proposal: {exc}") from exc
+    try:
+        book = await engine.start_confirm_proposal(book_id=book_id, edited_proposal=edited)
+    except ValueError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except Exception as exc:  # noqa: BLE001
+        logger.error(f"start_confirm_proposal failed: {exc}", exc_info=True)
+        raise HTTPException(status_code=500, detail=str(exc)) from exc
+    return {"book": _book_payload(book, resolved), "book_revision": revision}
+
+
+@router.post("/books/{book_id}/cancel-generation")
+async def cancel_generation_route(book_id: str) -> dict[str, Any]:
+    resolved = _resolve_book_or_404(book_id, edit=True)
+    engine = resolved.engine
+    try:
+        book = await engine.cancel_generation(book_id)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    return {"book": _book_payload(book, resolved)}
+
+
+@router.post("/books/{book_id}/retry-proposal", status_code=202)
+async def retry_proposal_route(book_id: str) -> dict[str, Any]:
+    resolved = _resolve_book_or_404(book_id, edit=True)
+    engine = resolved.engine
+    try:
+        book = await engine.retry_proposal(book_id)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except Exception as exc:  # noqa: BLE001
+        logger.error(f"retry_proposal failed: {exc}", exc_info=True)
+        raise HTTPException(status_code=500, detail=str(exc)) from exc
+    return {"book": _book_payload(book, resolved)}
 
 
 @router.post("/books/confirm-proposal")
