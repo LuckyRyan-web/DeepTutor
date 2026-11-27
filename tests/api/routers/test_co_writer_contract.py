@@ -10,6 +10,8 @@ from __future__ import annotations
 
 from pathlib import Path
 import re
+import time
+from types import SimpleNamespace
 
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
@@ -25,6 +27,7 @@ _dt_config.load_config_with_main = lambda *_a, **_k: {
 
 from deeptutor.api.routers import co_writer as co_writer_router
 from deeptutor.co_writer import edit_agent
+from deeptutor.services.async_jobs import AsyncJobService
 from deeptutor.co_writer.docx_converter import DocxConversionError
 from deeptutor.co_writer.storage import CoWriterStorage
 
@@ -67,6 +70,7 @@ class _StubEditAgent:
         self.binding = None
         self.fail_process_with: Exception | None = None
         self.fail_auto_mark_with: Exception | None = None
+        self.hold_automark = False
         self.stream_chunks = ["```markdown\n", "Edited body\n", "```"]
 
     def refresh_config(self) -> None:
@@ -85,10 +89,17 @@ class _StubEditAgent:
         }
 
     async def auto_mark(self, *, text):
+        import asyncio
+
         self.calls.append(("auto_mark", text))
         if self.fail_auto_mark_with is not None:
             raise self.fail_auto_mark_with
-        return {"marked_text": f"marked::{text}", "operation_id": "op-mark-0001"}
+        if self.hold_automark:
+            await asyncio.sleep(2)
+        return SimpleNamespace(
+            marked_text=f"marked::{text}",
+            operation_id="op-mark-0001",
+        )
 
     async def gather_context(self, *, source, query, kb_name, operation_id):
         self.calls.append(("gather_context", source, kb_name, query))
@@ -116,7 +127,27 @@ def agent(monkeypatch, tmp_path):
 
 
 @pytest.fixture()
-def client(monkeypatch, storage):
+def job_service(tmp_path, monkeypatch):
+    service = AsyncJobService(db_path=tmp_path / "async_jobs.sqlite3")
+    monkeypatch.setattr(co_writer_router, "get_async_job_service", lambda: service)
+    monkeypatch.setattr(
+        "deeptutor.multi_user.context.get_current_user",
+        lambda: SimpleNamespace(id="test-user", is_admin=True),
+    )
+    return service
+
+
+def _poll_job(service: AsyncJobService, job_id: str, timeout: float = 8.0) -> dict:
+    deadline = time.time() + timeout
+    job = service.get_job(job_id)
+    while job is not None and job.get("status") == "running" and time.time() < deadline:
+        time.sleep(0.05)
+        job = service.get_job(job_id)
+    return job or {"status": "missing", "job_id": job_id}
+
+
+@pytest.fixture()
+def client(monkeypatch, storage, job_service):  # noqa: ARG001
     monkeypatch.setattr(co_writer_router, "get_co_writer_storage", lambda: storage)
     app = FastAPI()
     app.include_router(co_writer_router.router)
@@ -538,21 +569,50 @@ def test_edit_action_maps_agent_exception_to_500(client, agent):
     assert "boom" in response.json()["detail"]
 
 
-def test_automark_forwards_text_and_returns_payload(client, agent):
-    response = client.post("/documents/actions/automark", json={"text": "mark me"})
-    assert response.status_code == 200, response.text
-    assert response.json() == {
-        "marked_text": "marked::mark me",
-        "operation_id": "op-mark-0001",
-    }
+def test_automark_forwards_text_and_returns_payload(client, agent, job_service):
+    import hashlib
+
+    response = client.post(
+        "/documents/actions/automark",
+        json={"text": "mark me", "doc_id": "a1b2c3d4e5f6"},
+    )
+    assert response.status_code == 202, response.text
+    payload = response.json()
+    assert "job" in payload
+    job_id = payload["job"]["job_id"]
+    assert payload["job"]["scope_key"] == "cowriter:automark:a1b2c3d4e5f6"
+    job = _poll_job(job_service, job_id)
+    assert job["status"] == "succeeded"
+    assert job["result"]["marked_text"] == "marked::mark me"
+    assert job["result"]["operation_id"] == "op-mark-0001"
+    assert job["progress_meta"]["source_hash"] == hashlib.sha256(
+        b"mark me"
+    ).hexdigest()
     assert agent.calls[0] == ("auto_mark", "mark me")
 
 
-def test_automark_maps_agent_exception_to_500(client, agent):
+def test_automark_maps_agent_exception_to_500(client, agent, job_service):
     agent.fail_auto_mark_with = RuntimeError("nope")
     response = client.post("/documents/actions/automark", json={"text": "mark me"})
-    assert response.status_code == 500
-    assert "nope" in response.json()["detail"]
+    assert response.status_code == 202, response.text
+    job_id = response.json()["job"]["job_id"]
+    job = _poll_job(job_service, job_id)
+    assert job["status"] == "failed"
+    assert "nope" in (job.get("error") or "")
+
+
+def test_automark_conflict_while_running(client, agent):
+    agent.hold_automark = True
+    first = client.post(
+        "/documents/actions/automark",
+        json={"text": "mark me", "doc_id": "a1b2c3d4e5f6"},
+    )
+    assert first.status_code == 202, first.text
+    second = client.post(
+        "/documents/actions/automark",
+        json={"text": "mark me", "doc_id": "a1b2c3d4e5f6"},
+    )
+    assert second.status_code == 409, second.text
 
 
 def test_react_edit_strips_output_fence_and_reports_tools_used(client, agent):

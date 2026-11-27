@@ -183,6 +183,8 @@ async def verify_tutor_reply(
     text: str,
     web_search: bool = False,
     language: str = "zh",
+    job_id: str | None = None,
+    on_stage: Any | None = None,
 ) -> dict[str, Any]:
     """Verify factual claims in an assistant reply on demand and cache the result."""
     cleaned_text = strip_status_line(text).strip()
@@ -212,6 +214,10 @@ async def verify_tutor_reply(
     judge_label = f"{judge_name}（与教学模型相同，仅作自查）" if is_self_check else judge_name
 
     claims: list[dict[str, Any]] = []
+    if on_stage is not None:
+        maybe = on_stage("llm_verify")
+        if asyncio.iscoroutine(maybe):
+            await maybe
     if materials:
         material_text = "\n\n".join(
             f"### {item['name']}\n{item['text']}" for item in materials[:6]
@@ -242,6 +248,10 @@ async def verify_tutor_reply(
     if use_web and claims:
         targets = [c for c in claims if c.get("verdict") == "unsupported"][:MAX_SEARCHES]
         if targets:
+            if on_stage is not None:
+                maybe = on_stage("web_verify")
+                if asyncio.iscoroutine(maybe):
+                    await maybe
             search_sys = tutor_prompt("verify_search", language)
 
             async def _check_one(claim: dict[str, Any]) -> dict[str, Any]:
@@ -291,12 +301,17 @@ async def verify_tutor_reply(
         "judge": judge_label,
         "message_key": message_key,
     }
+    if on_stage is not None:
+        maybe = on_stage("save_verify")
+        if asyncio.iscoroutine(maybe):
+            await maybe
     await asyncio.to_thread(
         store.save_tutor_verification,
         path_id,
         session_id=session_id,
         message_key=message_key,
         result=result,
+        job_id=job_id,
     )
     return result
 

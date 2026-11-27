@@ -1,9 +1,11 @@
 """Co-Writer backend tests: doc id validation, storage CRUD, history limits."""
 
+from contextlib import contextmanager
 from io import BytesIO
 import logging
 from pathlib import Path
 from types import SimpleNamespace
+import time
 import zipfile
 
 from docx import Document as DocxDocument
@@ -29,6 +31,7 @@ from deeptutor.co_writer.docx_converter import (
     markdown_to_docx,
 )
 from deeptutor.co_writer.storage import CoWriterStorage
+from deeptutor.services.async_jobs import AsyncJobService
 
 
 class _StubPathService:
@@ -178,10 +181,16 @@ def test_edit_actions_preserve_model_selection_errors(
     """Expected model-selection failures keep their HTTP status and detail."""
     monkeypatch.setattr(
         "deeptutor.multi_user.context.get_current_user",
-        lambda: SimpleNamespace(is_admin=False),
+        lambda: SimpleNamespace(is_admin=False, id="user-1"),
     )
     monkeypatch.setattr(
         "deeptutor.multi_user.model_access.has_capability_access", lambda _capability: False
+    )
+    jobs_db = tmp_path / "async_jobs.sqlite3"
+    monkeypatch.setattr(
+        co_writer_router,
+        "get_async_job_service",
+        lambda: AsyncJobService(db_path=jobs_db),
     )
     client, _storage = _client(tmp_path, monkeypatch)
     payload = {"text": "A passage", "instruction": "Rewrite"}
@@ -194,6 +203,50 @@ def test_edit_actions_preserve_model_selection_errors(
         if status == 403
         else "Invalid LLM selection: profile_id and model_id are required."
     )
+
+
+def test_automark_returns_async_job(tmp_path, monkeypatch):
+    jobs_db = tmp_path / "async_jobs.sqlite3"
+    service = AsyncJobService(db_path=jobs_db)
+    monkeypatch.setattr(co_writer_router, "get_async_job_service", lambda: service)
+    monkeypatch.setattr(
+        "deeptutor.multi_user.context.get_current_user",
+        lambda: SimpleNamespace(id="user-1", is_admin=True),
+    )
+
+    class _StubAgent:
+        async def auto_mark(self, *, text):
+            return SimpleNamespace(
+                marked_text=f"marked::{text}",
+                operation_id="op-1",
+            )
+
+        def refresh_config(self) -> None:
+            return None
+
+    @contextmanager
+    def _selected(_selection, language="en"):  # noqa: ANN001
+        yield _StubAgent()
+
+    monkeypatch.setattr(co_writer_router, "_selected_edit_agent", _selected)
+
+    app = FastAPI()
+    app.include_router(co_writer_router.router)
+    with TestClient(app) as client:
+        response = client.post(
+            "/documents/actions/automark",
+            json={"text": "passage", "llm_selection": None},
+        )
+        assert response.status_code == 202, response.text
+        job_id = response.json()["job"]["job_id"]
+        deadline = time.time() + 8.0
+        job = service.get_job(job_id)
+        while job is not None and job.get("status") == "running" and time.time() < deadline:
+            time.sleep(0.05)
+            job = service.get_job(job_id)
+        assert job is not None
+        assert job["status"] == "succeeded"
+        assert job["result"]["marked_text"] == "marked::passage"
 
 
 def test_llm_selection_uses_first_granted_model_for_ordinary_user(monkeypatch):

@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 from contextlib import contextmanager
 from datetime import datetime
+import hashlib
 import json
 import logging
 from pathlib import Path
@@ -27,7 +28,9 @@ from deeptutor.co_writer.storage import (
     CoWriterDocumentSummary,
     get_co_writer_storage,
 )
+from deeptutor.multi_user.context import get_current_user
 from deeptutor.runtime.stream_bus import StreamBus
+from deeptutor.services.async_jobs import AsyncJobConflictError, get_async_job_service
 from deeptutor.services.config import PROJECT_ROOT, load_config_with_main
 from deeptutor.services.model_selection.runtime import (
     activate_llm_selection,
@@ -193,6 +196,7 @@ class ReactEditResponse(BaseModel):
 class AutoMarkRequest(BaseModel):
     text: str = Field(max_length=_MAX_DOC_CHARS)
     llm_selection: LLMSelectionPayload | None = None
+    doc_id: str | None = Field(default=None, max_length=200)
 
 
 class AutoMarkResponse(BaseModel):
@@ -577,28 +581,46 @@ async def edit_text_react_stream(request: ReactEditRequest):
     )
 
 
-@router.post("/documents/actions/automark", response_model=AutoMarkResponse)
+@router.post("/documents/actions/automark", status_code=202)
 async def auto_mark_text(request: AutoMarkRequest):
-    """AI auto-mark text"""
-    from deeptutor.co_writer.edit_agent import print_stats
+    """AI auto-mark text as a durable async job."""
+    user = get_current_user()
+    doc_id = str(request.doc_id or "").strip()
+    scope_key = (
+        f"cowriter:automark:{doc_id}"
+        if doc_id
+        else f"cowriter:automark:user:{user.id}"
+    )
+    source_hash = hashlib.sha256(request.text.encode("utf-8")).hexdigest()
+    language = _current_language()
+    llm_selection = _validated_llm_selection(request.llm_selection)
+
+    async def _runner(_job_id: str) -> dict[str, str]:
+        from deeptutor.co_writer.edit_agent import print_stats
+
+        with _selected_edit_agent(llm_selection, language=language) as agent:
+            result = await agent.auto_mark(text=request.text)
+        print_stats()
+        return {
+            "marked_text": str(result.marked_text or ""),
+            "operation_id": str(result.operation_id or ""),
+        }
 
     try:
-        # Get agent with refreshed LLM configuration from Settings
-        with _selected_edit_agent(
-            _validated_llm_selection(request.llm_selection),
-            language=_current_language(),
-        ) as agent:
-            result = await agent.auto_mark(text=request.text)
-
-        # Print token stats
-        print_stats()
-
-        return result
-    except HTTPException:
-        raise
+        job = get_async_job_service().start_job(
+            scope_key,
+            "cowriter_automark",
+            _runner,
+            owner_user_id=user.id,
+            conflict_if_running=True,
+            progress_meta={"source_hash": source_hash, "doc_id": doc_id},
+        )
+    except AsyncJobConflictError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
     except Exception as e:
         traceback.print_exc()
-        raise HTTPException(status_code=500, detail=str(e))
+        raise HTTPException(status_code=500, detail=str(e)) from e
+    return {"job": job}
 
 
 @router.get("/documents/history")

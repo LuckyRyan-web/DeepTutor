@@ -24,7 +24,10 @@ export interface UseAsyncJobOptions {
   onCancelled?: (job: AsyncJob) => void;
 }
 
-export function useAsyncJob(scopeKey: string, options?: UseAsyncJobOptions) {
+export function useAsyncJob(
+  scopeKey: string | null | undefined,
+  options?: UseAsyncJobOptions,
+) {
   const [job, setJob] = useState<AsyncJob | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [isCancelling, setIsCancelling] = useState(false);
@@ -43,6 +46,13 @@ export function useAsyncJob(scopeKey: string, options?: UseAsyncJobOptions) {
 
   const clearError = useCallback(() => setError(null), []);
 
+  const reset = useCallback(() => {
+    setJob(null);
+    setError(null);
+    callbackKeyRef.current = null;
+    setElapsedSec(0);
+  }, []);
+
   const cancel = useCallback(async () => {
     if (!job?.job_id) return;
     setIsCancelling(true);
@@ -58,6 +68,7 @@ export function useAsyncJob(scopeKey: string, options?: UseAsyncJobOptions) {
   }, [job?.job_id]);
 
   useEffect(() => {
+    if (!scopeKey) return undefined;
     let disposed = false;
     void fetchActiveJob(scopeKey)
       .then((active) => {
@@ -135,5 +146,6 @@ export function useAsyncJob(scopeKey: string, options?: UseAsyncJobOptions) {
     attachJob,
     cancel,
     clearError,
+    reset,
   };
 }

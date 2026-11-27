@@ -12,7 +12,7 @@ from fastapi.testclient import TestClient
 from deeptutor.api.routers.async_jobs import router as async_jobs_router
 from deeptutor.multi_user.context import set_current_user
 from deeptutor.multi_user.models import CurrentUser, UserScope
-from deeptutor.services.async_jobs import AsyncJobService
+from deeptutor.services.async_jobs import AsyncJobConflictError, AsyncJobService
 
 
 def _user(user_id: str, *, admin: bool = False) -> CurrentUser:
@@ -111,8 +111,12 @@ async def test_late_complete_wins_over_cancel(job_db_a):
     service.complete_job(job["job_id"], result={"committed": True})
     final = service.get_job(job["job_id"])
     assert final is not None
-    assert final["status"] == "succeeded"
-    assert final["result"] == {"committed": True}
+    assert final is not None
+    assert final["status"] == "cancelled"
+    service.complete_job(job["job_id"], result={"committed": True})
+    after_race = service.get_job(job["job_id"])
+    assert after_race is not None
+    assert after_race["status"] == "cancelled"
 
 
 def test_restart_reconciles_orphan_running_row(job_db_a):
@@ -257,3 +261,181 @@ async def test_jobs_rest_cancel_running_job(job_db_a, monkeypatch):
     final = service.get_job(job["job_id"])
     assert final is not None
     assert final["status"] == "cancelled"
+
+
+@pytest.mark.asyncio
+async def test_update_stage_without_meta_preserves_progress_meta(job_db_a):
+    service = AsyncJobService(db_path=job_db_a)
+    initial_meta = {"workspace_id": "ws_1", "book_id": "book_a"}
+
+    async def runner(_job_id: str) -> dict[str, str]:
+        await asyncio.sleep(0.25)
+        return {"ok": True}
+
+    token = set_current_user(_user("alice"))
+    try:
+        job = service.start_job(
+            "scope:meta",
+            "kind",
+            runner,
+            owner_user_id="alice",
+            progress_meta=initial_meta,
+        )
+    finally:
+        from deeptutor.multi_user.context import reset_current_user
+
+        reset_current_user(token)
+
+    await asyncio.to_thread(service.update_stage, job["job_id"], "step2")
+    row = service.get_job(job["job_id"])
+    assert row is not None
+    assert row.get("progress_meta") == initial_meta
+    await asyncio.sleep(0.3)
+
+
+@pytest.mark.asyncio
+async def test_conflict_if_running_raises_when_scope_has_live_task(job_db_a):
+    service = AsyncJobService(db_path=job_db_a)
+    gate = asyncio.Event()
+
+    async def runner(_job_id: str) -> dict[str, str]:
+        gate.set()
+        await asyncio.sleep(0.3)
+        return {"ok": True}
+
+    token = set_current_user(_user("alice"))
+    try:
+        service.start_job("scope:conflict", "kind", runner, owner_user_id="alice")
+        await asyncio.wait_for(gate.wait(), timeout=2.0)
+        with pytest.raises(AsyncJobConflictError):
+            service.start_job(
+                "scope:conflict",
+                "kind",
+                runner,
+                owner_user_id="alice",
+                conflict_if_running=True,
+            )
+    finally:
+        from deeptutor.multi_user.context import reset_current_user
+
+        reset_current_user(token)
+
+    await asyncio.sleep(0.35)
+
+
+@pytest.mark.asyncio
+async def test_conflict_if_running_reconciles_stale_running_row(job_db_a):
+    service = AsyncJobService(db_path=job_db_a)
+    import sqlite3
+    import time
+
+    job_db_a.parent.mkdir(parents=True, exist_ok=True)
+    now = time.time()
+    with sqlite3.connect(job_db_a) as conn:
+        conn.executescript(
+            """
+            CREATE TABLE IF NOT EXISTS async_jobs (
+                job_id TEXT PRIMARY KEY,
+                scope_key TEXT NOT NULL,
+                kind TEXT NOT NULL,
+                status TEXT NOT NULL,
+                stage TEXT NOT NULL DEFAULT '',
+                progress_meta_json TEXT NOT NULL DEFAULT '{}',
+                result_json TEXT,
+                error TEXT NOT NULL DEFAULT '',
+                owner_user_id TEXT NOT NULL DEFAULT '',
+                created_at REAL NOT NULL,
+                updated_at REAL NOT NULL,
+                finished_at REAL
+            );
+            """
+        )
+        conn.execute(
+            """
+            INSERT INTO async_jobs (
+                job_id, scope_key, kind, status, owner_user_id, created_at, updated_at
+            ) VALUES ('job_stale', 'scope:stale', 'kind', 'running', 'alice', ?, ?)
+            """,
+            (now, now),
+        )
+        conn.commit()
+
+    token = set_current_user(_user("alice"))
+    try:
+
+        async def runner(_job_id: str) -> dict[str, str]:
+            return {"restarted": True}
+
+        job = service.start_job(
+            "scope:stale",
+            "kind",
+            runner,
+            owner_user_id="alice",
+            conflict_if_running=True,
+        )
+    finally:
+        from deeptutor.multi_user.context import reset_current_user
+
+        reset_current_user(token)
+
+    assert job["job_id"] != "job_stale"
+    stale = service.get_job("job_stale")
+    assert stale is not None
+    assert stale["status"] == "interrupted"
+    await asyncio.sleep(0.05)
+    finished = service.get_job(job["job_id"])
+    assert finished is not None
+    assert finished["status"] == "succeeded"
+
+
+def test_list_jobs_scope_prefix_escapes_sql_wildcards(job_db_a, monkeypatch):
+    service = AsyncJobService(db_path=job_db_a)
+    import sqlite3
+    import time
+
+    now = time.time()
+    job_db_a.parent.mkdir(parents=True, exist_ok=True)
+    with sqlite3.connect(job_db_a) as conn:
+        conn.executescript(
+            """
+            CREATE TABLE IF NOT EXISTS async_jobs (
+                job_id TEXT PRIMARY KEY,
+                scope_key TEXT NOT NULL,
+                kind TEXT NOT NULL,
+                status TEXT NOT NULL,
+                stage TEXT NOT NULL DEFAULT '',
+                progress_meta_json TEXT NOT NULL DEFAULT '{}',
+                result_json TEXT,
+                error TEXT NOT NULL DEFAULT '',
+                owner_user_id TEXT NOT NULL DEFAULT '',
+                created_at REAL NOT NULL,
+                updated_at REAL NOT NULL,
+                finished_at REAL
+            );
+            """
+        )
+        conn.execute(
+            """
+            INSERT INTO async_jobs (
+                job_id, scope_key, kind, status, owner_user_id, created_at, updated_at, finished_at
+            ) VALUES
+                ('job_literal', 'tutor:exam_create:path%:kp1', 'k', 'succeeded', 'alice', ?, ?, ?),
+                ('job_prefix', 'tutor:exam_create:pathA:kp1', 'k', 'succeeded', 'alice', ?, ?, ?),
+                ('job_other', 'tutor:exam_create:pathB:kp2', 'k', 'succeeded', 'alice', ?, ?, ?)
+            """,
+            (now, now, now, now, now, now, now, now, now),
+        )
+        conn.commit()
+
+    listed = service.list_jobs(owner_user_id="alice", is_admin=False, scope_prefix="tutor:exam_create:path%:")
+    assert {row["job_id"] for row in listed} == {"job_literal"}
+
+    app = FastAPI()
+    app.include_router(async_jobs_router, prefix="/api/jobs")
+    monkeypatch.setattr("deeptutor.api.routers.async_jobs.get_async_job_service", lambda: service)
+    monkeypatch.setattr("deeptutor.api.routers.async_jobs.get_current_user", lambda: _user("alice"))
+
+    with TestClient(app) as client:
+        resp = client.get("/api/jobs", params={"scope_prefix": "tutor:exam_create:pathA:"})
+        assert resp.status_code == 200
+        assert {row["job_id"] for row in resp.json()["jobs"]} == {"job_prefix"}

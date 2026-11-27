@@ -45,6 +45,23 @@ async function jobsJson<T>(path: string, init?: RequestInit): Promise<T> {
   return res.json() as Promise<T>;
 }
 
+export function listAsyncJobs(options: {
+  scopeKey?: string;
+  scopePrefix?: string;
+  status?: AsyncJobStatus;
+  limit?: number;
+} = {}) {
+  const params = new URLSearchParams();
+  if (options.scopeKey) params.set("scope_key", options.scopeKey);
+  if (options.scopePrefix) params.set("scope_prefix", options.scopePrefix);
+  if (options.status) params.set("status", options.status);
+  if (options.limit != null) params.set("limit", String(options.limit));
+  const qs = params.toString();
+  return jobsJson<{ jobs: AsyncJob[] }>(
+    `/api/jobs${qs ? `?${qs}` : ""}`,
+  ).then((data) => data.jobs ?? []);
+}
+
 export function fetchActiveJob(scopeKey: string) {
   return jobsJson<{ job: AsyncJob | null }>(
     `/api/jobs/active?scope_key=${encodeURIComponent(scopeKey)}`,

@@ -14,10 +14,13 @@ import {
   UserCheck,
 } from "lucide-react";
 
+import { AsyncJobView } from "@/components/shared/AsyncJobView";
 import { LearningShell } from "@/components/learning/LearningShell";
 import { CrossReviewCard } from "@/components/space/learning/CrossReviewCard";
 import { InterleavedReviewPanel } from "@/components/space/learning/InterleavedReviewPanel";
 import { LearnerArchivePanel } from "@/components/space/learning/LearnerArchivePanel";
+import { useAsyncJob } from "@/hooks/useAsyncJob";
+import { listAsyncJobs } from "@/lib/async-jobs-api";
 import { MASTERY_HOME } from "@/lib/learning-routes";
 import {
   fetchCrossReviewHistory,
@@ -44,7 +47,6 @@ export default function TutorReviewCenterPage() {
   const [openCross, setOpenCross] = useState<CrossReviewItem | null>(null);
   const [crossHistory, setCrossHistory] = useState<CrossReviewItem[]>([]);
   const [masteredCount, setMasteredCount] = useState(0);
-  const [crossBusy, setCrossBusy] = useState(false);
 
   const [archiveEntries, setArchiveEntries] = useState<LearnerArchiveEntry[]>(
     [],
@@ -74,41 +76,107 @@ export default function TutorReviewCenterPage() {
     }
   }, [t]);
 
+  const {
+    job: crossCreateJob,
+    isRunning: crossCreateRunning,
+    isCancelling: crossCreateCancelling,
+    elapsedSec: crossCreateElapsedSec,
+    attachJob: attachCrossCreateJob,
+    cancel: cancelCrossCreateJob,
+  } = useAsyncJob(null, {
+    onSucceeded: (job) => {
+      setError(null);
+      setOpenCross(job.result as CrossReviewItem);
+    },
+    onFailed: (job) => {
+      setError(job.error || t("Failed to start cross-node synthesis review."));
+    },
+    onCancelled: () => {
+      void loadAll();
+    },
+  });
+
+  const {
+    job: crossSubmitJob,
+    isRunning: crossSubmitRunning,
+    isCancelling: crossSubmitCancelling,
+    elapsedSec: crossSubmitElapsedSec,
+    attachJob: attachCrossSubmitJob,
+    cancel: cancelCrossSubmitJob,
+  } = useAsyncJob(null, {
+    onSucceeded: () => {
+      void loadAll();
+    },
+    onFailed: (job) => {
+      setError(job.error || t("Failed to grade cross-node synthesis review."));
+      void loadAll();
+    },
+    onCancelled: () => {
+      void loadAll();
+    },
+  });
+
+  useEffect(() => {
+    let cancelled = false;
+    void (async () => {
+      try {
+        const [createJobs, submitJobs] = await Promise.all([
+          listAsyncJobs({
+            status: "running",
+            scopePrefix: "tutor:review_cross_create:",
+            limit: 100,
+          }),
+          listAsyncJobs({
+            status: "running",
+            scopePrefix: "tutor:review_cross_submit:",
+            limit: 100,
+          }),
+        ]);
+        if (cancelled) return;
+        const createRunning = createJobs.find((j) => j.status === "running");
+        const submitRunning = submitJobs.find((j) => j.status === "running");
+        if (createRunning) attachCrossCreateJob(createRunning);
+        if (submitRunning) attachCrossSubmitJob(submitRunning);
+      } catch {
+        // Best-effort recovery after refresh
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [attachCrossCreateJob, attachCrossSubmitJob]);
+
   useEffect(() => {
     void loadAll();
   }, [loadAll]);
 
   const handleStartCross = async () => {
-    setCrossBusy(true);
     setError(null);
+    if (crossCreateRunning) return;
     try {
-      const created = await startCrossReview(true);
-      setOpenCross(created);
+      const res = await startCrossReview(true);
+      attachCrossCreateJob(res.job);
     } catch (reason: unknown) {
       setError(
         reason instanceof Error
           ? reason.message
           : t("Failed to start cross-node synthesis review."),
       );
-    } finally {
-      setCrossBusy(false);
     }
   };
 
   const handleSubmitCross = async (crossId: string, answer: string) => {
-    setCrossBusy(true);
     setError(null);
+    if (crossSubmitRunning) return;
     try {
-      await submitCrossReview(crossId, answer);
-      await loadAll();
+      const res = await submitCrossReview(crossId, answer);
+      attachCrossSubmitJob(res.job);
     } catch (reason: unknown) {
       setError(
         reason instanceof Error
           ? reason.message
           : t("Failed to grade cross-node synthesis review."),
       );
-    } finally {
-      setCrossBusy(false);
     }
   };
 
@@ -188,7 +256,42 @@ export default function TutorReviewCenterPage() {
         />
       ) : tab === "cross" ? (
         <div className="space-y-5">
-          {!openCross && (
+          {(crossCreateRunning || crossSubmitRunning) && (
+            <AsyncJobView
+              title={
+                crossSubmitRunning
+                  ? t("Grading cross-node synthesis…")
+                  : t("Generating synthesis challenge…")
+              }
+              stage={
+                crossSubmitRunning ? crossSubmitJob?.stage : crossCreateJob?.stage
+              }
+              startedAt={
+                crossSubmitRunning
+                  ? crossSubmitJob?.created_at
+                  : crossCreateJob?.created_at
+              }
+              elapsedSec={
+                crossSubmitRunning
+                  ? crossSubmitElapsedSec
+                  : crossCreateElapsedSec
+              }
+              onCancel={() =>
+                void (
+                  crossSubmitRunning
+                    ? cancelCrossSubmitJob()
+                    : cancelCrossCreateJob()
+                )
+              }
+              cancelling={
+                crossSubmitRunning
+                  ? crossSubmitCancelling
+                  : crossCreateCancelling
+              }
+            />
+          )}
+
+          {!openCross && !crossCreateRunning && (
             <div className="flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-[var(--border)] bg-[var(--card)] p-5">
               <div>
                 <h3 className="text-sm font-semibold text-[var(--foreground)]">
@@ -202,15 +305,11 @@ export default function TutorReviewCenterPage() {
               </div>
               <button
                 type="button"
-                disabled={crossBusy || masteredCount < 2}
+                disabled={crossCreateRunning || crossSubmitRunning || masteredCount < 2}
                 onClick={() => void handleStartCross()}
                 className="inline-flex items-center gap-1.5 rounded-xl bg-[var(--primary)] px-4 py-2 text-xs font-semibold text-[var(--primary-foreground)] transition hover:opacity-90 disabled:opacity-50"
               >
-                {crossBusy ? (
-                  <Loader2 className="h-3.5 w-3.5 animate-spin" />
-                ) : (
-                  <Sparkles className="h-3.5 w-3.5" />
-                )}
+                <Sparkles className="h-3.5 w-3.5" />
                 {masteredCount < 2
                   ? t("Master at least 2 nodes first")
                   : t("Start New Synthesis Challenge")}
@@ -218,10 +317,10 @@ export default function TutorReviewCenterPage() {
             </div>
           )}
 
-          {openCross && (
+          {openCross && !crossSubmitRunning && (
             <CrossReviewCard
               item={openCross}
-              busy={crossBusy}
+              busy={crossSubmitRunning}
               onSubmit={(id, ans) => void handleSubmitCross(id, ans)}
             />
           )}

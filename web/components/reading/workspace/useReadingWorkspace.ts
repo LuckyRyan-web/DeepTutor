@@ -6,7 +6,8 @@ import { useRouter } from "next/navigation";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 
-import { waitForAsyncJob } from "@/lib/async-jobs-api";
+import { listAsyncJobs } from "@/lib/async-jobs-api";
+import { useAsyncJob } from "@/hooks/useAsyncJob";
 import { useReading } from "@/context/ReadingContext";
 import { useChatStateAdapter } from "@/features/chat/ChatStateAdapter";
 import {
@@ -78,6 +79,47 @@ export function useReadingWorkspace(
   // belongs to wherever the learner came from, never to this collection.
   const inheritedSessionRef = useRef<string | null>(null);
   const transcriptRequestRef = useRef(0);
+
+  const {
+    job: masteryOutlineJob,
+    isRunning: masteryOutlineRunning,
+    isCancelling: masteryOutlineCancelling,
+    elapsedSec: masteryOutlineElapsedSec,
+    attachJob: attachMasteryOutlineJob,
+    cancel: cancelMasteryOutlineJob,
+  } = useAsyncJob(null, {
+    onSucceeded: () => {
+      setNotice(t("Mastery Path created. Open Learning Space to begin."));
+    },
+    onFailed: (job) => {
+      setNotice(job.error || t("Mastery Path creation failed."));
+    },
+    onCancelled: () => {
+      setNotice(t("Mastery Path creation cancelled."));
+    },
+  });
+
+  useEffect(() => {
+    let cancelled = false;
+    void listAsyncJobs({
+      status: "running",
+      scopePrefix: "mastery:generate_outline:",
+      limit: 100,
+    })
+      .then((jobs) => {
+        if (cancelled) return;
+        const match = jobs.find(
+          (job) =>
+            (job.progress_meta as { workspace_id?: string } | null)?.workspace_id ===
+            workspaceId,
+        );
+        if (match) attachMasteryOutlineJob(match);
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, [workspaceId, attachMasteryOutlineJob]);
 
   const refreshConversations = useCallback(async () => {
     const result = await listReadingConversations(workspaceId);
@@ -490,11 +532,7 @@ export function useReadingWorkspace(
           workspace.workspace_id,
           bookId.trim(),
         );
-        const finished = await waitForAsyncJob(job.job_id);
-        if (finished.status !== "succeeded") {
-          throw new Error(finished.error || t("Mastery Path creation failed."));
-        }
-        setNotice(t("Mastery Path created. Open Learning Space to begin."));
+        attachMasteryOutlineJob(job);
       } catch (caught) {
         setNotice(
           caught instanceof Error
@@ -504,7 +542,7 @@ export function useReadingWorkspace(
         throw caught;
       }
     },
-    [t, workspace],
+    [attachMasteryOutlineJob, t, workspace],
   );
 
   const renameWorkspace = useCallback(
@@ -551,5 +589,10 @@ export function useReadingWorkspace(
     buildMasteryPath,
     renameWorkspace,
     reportViewport,
+    masteryOutlineJob,
+    masteryOutlineRunning,
+    masteryOutlineCancelling,
+    masteryOutlineElapsedSec,
+    cancelMasteryOutlineJob,
   };
 }

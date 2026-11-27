@@ -4,6 +4,8 @@ import { useTranslation } from "react-i18next";
 import { AlertCircle, HelpCircle, Loader2, RefreshCw } from "lucide-react";
 
 import RichMarkdownRenderer from "@/components/common/RichMarkdownRenderer";
+import { AsyncJobView } from "@/components/shared/AsyncJobView";
+import type { AsyncJob } from "@/lib/async-jobs-api";
 import type { TutorNoteEntry } from "@/lib/tutor-api";
 
 const MERMAID_START_RE =
@@ -30,17 +32,27 @@ export function TutorNoteCard({
   entry,
   busy = false,
   onGenerate,
+  activeJob = null,
+  onCancel,
+  cancelling = false,
 }: {
   entry: TutorNoteEntry;
   busy?: boolean;
   onGenerate?: (kpId: string, force: boolean) => void;
+  activeJob?: AsyncJob | null;
+  onCancel?: () => void;
+  cancelling?: boolean;
 }) {
   const { t } = useTranslation();
   const note = entry.note;
+  const noteRunning = activeJob?.status === "running";
+  const jobTitle = note
+    ? t("Regenerating study note…")
+    : t("Generating study note…");
 
   if (!note) {
     return (
-      <div className="rounded-xl border border-dashed border-[var(--border)] bg-[var(--card)] p-4">
+      <div className="rounded-xl border border-dashed border-[var(--border)] bg-[var(--card)] p-4 space-y-3">
         <div className="flex flex-wrap items-center justify-between gap-2">
           <div>
             <div className="text-[11px] text-[var(--muted-foreground)]">
@@ -50,7 +62,7 @@ export function TutorNoteCard({
               {entry.kp_name}
             </h4>
           </div>
-          {onGenerate && (
+          {onGenerate && !noteRunning && (
             <button
               type="button"
               disabled={busy}
@@ -62,6 +74,16 @@ export function TutorNoteCard({
             </button>
           )}
         </div>
+        {noteRunning && (
+          <AsyncJobView
+            compact
+            title={jobTitle}
+            stage={activeJob.stage || undefined}
+            startedAt={activeJob.created_at}
+            onCancel={onCancel}
+            cancelling={cancelling}
+          />
+        )}
       </div>
     );
   }
@@ -92,7 +114,7 @@ export function TutorNoteCard({
           )}
         </div>
 
-        {onGenerate && (
+        {onGenerate && !noteRunning && (
           <button
             type="button"
             disabled={busy}
@@ -108,6 +130,19 @@ export function TutorNoteCard({
           </button>
         )}
       </header>
+
+      {noteRunning && (
+        <div className="mt-3">
+          <AsyncJobView
+            compact
+            title={jobTitle}
+            stage={activeJob.stage || undefined}
+            startedAt={activeJob.created_at}
+            onCancel={onCancel}
+            cancelling={cancelling}
+          />
+        </div>
+      )}
 
       {(isMermaid || safeSvg) && (
         <div className="mt-4 overflow-x-auto rounded-xl border border-[var(--border)] bg-[var(--background)] p-3">

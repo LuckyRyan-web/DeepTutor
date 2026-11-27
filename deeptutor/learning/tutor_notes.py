@@ -116,6 +116,7 @@ async def generate_node_summary(
     *,
     transcript_text: str,
     language: str = "zh",
+    job_id: str | None = None,
 ) -> dict[str, Any] | None:
     """Summarize a passed node and persist it on ``TutorNodeState.summary``."""
     progress = await asyncio.to_thread(store.load, path_id)
@@ -140,7 +141,10 @@ async def generate_node_summary(
 
     def _save(tx: Any) -> dict[str, Any]:
         from deeptutor.learning.models import TutorNodeState
+        from deeptutor.learning.storage import JobCancelledError
 
+        if job_id and tx.is_job_cancelled(job_id):
+            raise JobCancelledError(f"Job {job_id} was cancelled before saving node summary")
         node_state = tx.progress.tutor_nodes.setdefault(kp_id, TutorNodeState())
         node_state.summary = summary
         tx.touch()
@@ -158,6 +162,8 @@ async def generate_node_note(
     transcript_text: str = "",
     force: bool = False,
     language: str = "zh",
+    job_id: str | None = None,
+    on_stage: Any | None = None,
 ) -> dict[str, Any]:
     """Generate or return cached personalized note for a mastered node."""
     if not force:
@@ -224,6 +230,10 @@ async def generate_node_note(
         + mistake_block
         + f"\n=== 完整教学对话 transcript ===\n{transcript_text or '（暂无详细对话）'}"
     )
+    if on_stage is not None:
+        maybe = on_stage("llm_note")
+        if asyncio.iscoroutine(maybe):
+            await maybe
     raw = await complete_tutor_json(
         llm_cfg,
         system=tutor_prompt("note", language),
@@ -236,7 +246,7 @@ async def generate_node_note(
         fallback_title=kp.name,
         allow_misconception=has_recorded_mistake,
     )
-    return await asyncio.to_thread(store.save_tutor_note, path_id, kp_id, note)
+    return await asyncio.to_thread(store.save_tutor_note, path_id, kp_id, note, job_id=job_id)
 
 
 def export_notes_markdown(topic_name: str, entries: list[dict[str, Any]]) -> str:

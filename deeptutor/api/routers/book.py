@@ -22,11 +22,13 @@ from deeptutor.book import progress as progress_ops
 from deeptutor.book.errors import BookPausedError
 from deeptutor.book.export import export_filename, render_book_markdown
 from deeptutor.book.models import (
+    BlockStatus,
     BlockType,
     BookProposal,
     ContentType,
     LearningCapture,
     LearningCaptureStatus,
+    PageStatus,
     Spine,
 )
 from deeptutor.book.storage import get_book_storage
@@ -225,6 +227,11 @@ class SupplementRequest(BaseModel):
     page_id: str
     topic: str
     expected_revision: int | None = Field(default=None, ge=1)
+
+
+class CancelPageOpRequest(BaseModel):
+    block_id: str | None = None
+    op_type: str | None = None
 
 
 class PageChatSessionRequest(BaseModel):
@@ -764,6 +771,16 @@ async def get_book(book_id: str, include_blocks: bool = True) -> dict[str, Any]:
 
     # A compiled book is hundreds of KB across one file per page.
     spine, pages, progress = await asyncio.to_thread(_read)
+    reconciled: list[Any] = []
+    for page in pages:
+        if page.status == PageStatus.GENERATING or any(
+            block.status == BlockStatus.GENERATING for block in page.blocks
+        ):
+            fresh = engine.reconcile_stale_page(book_id, page.id)
+            reconciled.append(fresh if fresh is not None else page)
+        else:
+            reconciled.append(page)
+    pages = reconciled
     return {
         "book": _book_payload(book, resolved),
         "spine": spine.model_dump(mode="json") if spine else None,
@@ -787,7 +804,7 @@ async def get_spine(book_id: str) -> dict[str, Any]:
 @router.get("/books/{book_id}/pages/{page_id}")
 async def get_page(book_id: str, page_id: str) -> dict[str, Any]:
     engine = _resolve_book_or_404(book_id).engine
-    page = engine.load_page(book_id, page_id)
+    page = engine.reconcile_stale_page(book_id, page_id)
     if page is None:
         raise HTTPException(status_code=404, detail="Page not found")
     return {"page": page.model_dump(mode="json")}
@@ -1013,7 +1030,7 @@ async def compile_page(req: CompilePageRequest) -> dict[str, Any]:
     return {"page": page.model_dump(mode="json"), "book_revision": revision}
 
 
-@router.post("/books/regenerate-block")
+@router.post("/books/regenerate-block", status_code=202)
 async def regenerate_block(req: RegenerateBlockRequest) -> dict[str, Any]:
     resolved = _resolve_book_or_404(req.book_id, edit=True)
     engine = resolved.engine
@@ -1025,7 +1042,7 @@ async def regenerate_block(req: RegenerateBlockRequest) -> dict[str, Any]:
         extra={"page_id": req.page_id, "block_id": req.block_id},
     )
     try:
-        block = await engine.regenerate_block(
+        block = engine.start_regenerate_block(
             book_id=req.book_id,
             page_id=req.page_id,
             block_id=req.block_id,
@@ -1125,7 +1142,7 @@ async def move_block(req: MoveBlockRequest) -> dict[str, Any]:
     return {"ok": True, "book_revision": revision}
 
 
-@router.post("/books/change-block-type")
+@router.post("/books/change-block-type", status_code=202)
 async def change_block_type(req: ChangeBlockTypeRequest) -> dict[str, Any]:
     resolved = _resolve_book_or_404(req.book_id, edit=True)
     engine = resolved.engine
@@ -1138,7 +1155,7 @@ async def change_block_type(req: ChangeBlockTypeRequest) -> dict[str, Any]:
     )
     new_type = _coerce_block_type(req.new_type)
     try:
-        block = await engine.change_block_type(
+        block = engine.start_change_block_type(
             book_id=req.book_id,
             page_id=req.page_id,
             block_id=req.block_id,
@@ -1155,7 +1172,7 @@ async def change_block_type(req: ChangeBlockTypeRequest) -> dict[str, Any]:
     return {"block": block.model_dump(mode="json"), "book_revision": revision}
 
 
-@router.post("/books/deep-dive")
+@router.post("/books/deep-dive", status_code=202)
 async def deep_dive(req: DeepDiveRequest) -> dict[str, Any]:
     resolved = _resolve_book_or_404(req.book_id, edit=True)
     engine = resolved.engine
@@ -1168,7 +1185,7 @@ async def deep_dive(req: DeepDiveRequest) -> dict[str, Any]:
     )
     content_type = _coerce_content_type(req.content_type)
     try:
-        page = await engine.create_deep_dive_subpage(
+        page = engine.start_deep_dive_subpage(
             book_id=req.book_id,
             parent_page_id=req.parent_page_id,
             topic=req.topic,
@@ -1183,6 +1200,32 @@ async def deep_dive(req: DeepDiveRequest) -> dict[str, Any]:
     if page is None:
         raise HTTPException(status_code=404, detail="Parent page not found")
     return {"page": page.model_dump(mode="json"), "book_revision": revision}
+
+
+@router.post("/books/{book_id}/pages/{page_id}/cancel-op")
+async def cancel_page_op(
+    book_id: str,
+    page_id: str,
+    req: CancelPageOpRequest | None = None,
+) -> dict[str, Any]:
+    resolved = _resolve_book_or_404(book_id, edit=True)
+    engine = resolved.engine
+    body = req or CancelPageOpRequest()
+    try:
+        page = await engine.cancel_page_op(
+            book_id,
+            page_id,
+            block_id=body.block_id,
+            op_type=body.op_type,
+        )
+    except BookPausedError as exc:
+        raise _book_paused_http(exc)
+    except Exception as exc:  # noqa: BLE001
+        logger.error(f"cancel_page_op failed: {exc}", exc_info=True)
+        raise HTTPException(status_code=500, detail=str(exc))
+    if page is None:
+        raise HTTPException(status_code=404, detail="Page not found")
+    return {"page": page.model_dump(mode="json")}
 
 
 @router.post("/books/quiz-attempt")
@@ -1429,7 +1472,7 @@ async def refresh_fingerprints(
     return {**result, "book_revision": revision}
 
 
-@router.post("/books/supplement")
+@router.post("/books/supplement", status_code=202)
 async def supplement(req: SupplementRequest) -> dict[str, Any]:
     resolved = _resolve_book_or_404(req.book_id, edit=True)
     engine = resolved.engine
@@ -1441,7 +1484,7 @@ async def supplement(req: SupplementRequest) -> dict[str, Any]:
         extra={"page_id": req.page_id, "topic": req.topic},
     )
     try:
-        block = await engine.supplement_for_weakness(
+        block, _started = engine.start_supplement_for_weakness(
             book_id=req.book_id,
             page_id=req.page_id,
             topic=req.topic,

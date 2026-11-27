@@ -5,7 +5,7 @@ import "@/components/space/learning/mastery-theme.css";
 import dynamic from "next/dynamic";
 import Link from "next/link";
 import { useParams } from "next/navigation";
-import { useEffect, useState } from "react";
+import { useCallback, useEffect, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { ArrowLeft, BookmarkPlus, Check, Copy, Loader2, Printer } from "lucide-react";
 
@@ -18,6 +18,12 @@ const SaveToNotebookModal = dynamic(
   () => import("@/components/notebook/SaveToNotebookModal"),
   { ssr: false },
 );
+import {
+  cancelAsyncJob,
+  fetchJob,
+  listAsyncJobs,
+  type AsyncJob,
+} from "@/lib/async-jobs-api";
 import { masteryTopicRoute } from "@/lib/learning-routes";
 import {
   exportTutorNotesMarkdown,
@@ -36,6 +42,12 @@ export default function TutorPrintableNotesPage() {
   const [notes, setNotes] = useState<TutorNoteEntry[] | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [busyKpId, setBusyKpId] = useState<string | null>(null);
+  const [activeNoteJobs, setActiveNoteJobs] = useState<Record<string, AsyncJob>>(
+    {},
+  );
+  const [cancellingNoteKps, setCancellingNoteKps] = useState<
+    Record<string, boolean>
+  >({});
   const [copyBusy, setCopyBusy] = useState(false);
   const [copied, setCopied] = useState(false);
   const [saveBusy, setSaveBusy] = useState(false);
@@ -67,14 +79,97 @@ export default function TutorPrintableNotesPage() {
     };
   }, [pathId, t]);
 
+  const noteScopePrefix = `tutor:note:${pathId}:`;
+
+  const refreshNotes = useCallback(async () => {
+    const refreshed = await fetchTutorNotes(pathId);
+    setTopicName(refreshed.topic_name);
+    setNotes(refreshed.notes);
+  }, [pathId]);
+
+  useEffect(() => {
+    if (!pathId) return;
+    let cancelled = false;
+    void listAsyncJobs({
+      status: "running",
+      scopePrefix: noteScopePrefix,
+      limit: 100,
+    })
+      .then((jobs) => {
+        if (cancelled) return;
+        const next: Record<string, AsyncJob> = {};
+        for (const job of jobs) {
+          if (!job.scope_key.startsWith(noteScopePrefix)) continue;
+          const kpId = job.scope_key.slice(noteScopePrefix.length);
+          if (kpId) next[kpId] = job;
+        }
+        setActiveNoteJobs((prev) => ({ ...prev, ...next }));
+      })
+      .catch(() => {
+        // Best-effort recovery after refresh
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [noteScopePrefix, pathId]);
+
+  useEffect(() => {
+    const running = Object.entries(activeNoteJobs).filter(
+      ([, job]) => job.status === "running",
+    );
+    if (running.length === 0) return undefined;
+
+    let disposed = false;
+    const poll = () => {
+      void Promise.all(
+        running.map(async ([kpId, job]) => {
+          try {
+            const updated = await fetchJob(job.job_id);
+            return { kpId, job: updated };
+          } catch {
+            return null;
+          }
+        }),
+      ).then((results) => {
+        if (disposed) return;
+        let refresh = false;
+        setActiveNoteJobs((prev) => {
+          const next = { ...prev };
+          for (const row of results) {
+            if (!row) continue;
+            const { kpId, job } = row;
+            if (job.status === "succeeded") {
+              delete next[kpId];
+              refresh = true;
+            } else if (job.status === "cancelled") {
+              delete next[kpId];
+            } else if (job.status === "failed" || job.status === "interrupted") {
+              delete next[kpId];
+              setError(job.error || t("Failed to generate study note."));
+            } else {
+              next[kpId] = job;
+            }
+          }
+          return next;
+        });
+        if (refresh) void refreshNotes();
+      });
+    };
+
+    poll();
+    const id = window.setInterval(poll, 1500);
+    return () => {
+      disposed = true;
+      window.clearInterval(id);
+    };
+  }, [activeNoteJobs, refreshNotes, t]);
+
   const handleGenerate = async (kpId: string, force: boolean) => {
     setBusyKpId(kpId);
     setError(null);
     try {
-      await generateTutorNote(pathId, kpId, force);
-      const refreshed = await fetchTutorNotes(pathId);
-      setTopicName(refreshed.topic_name);
-      setNotes(refreshed.notes);
+      const { job } = await generateTutorNote(pathId, kpId, force);
+      setActiveNoteJobs((prev) => ({ ...prev, [kpId]: job }));
     } catch (reason: unknown) {
       setError(
         reason instanceof Error
@@ -83,6 +178,36 @@ export default function TutorPrintableNotesPage() {
       );
     } finally {
       setBusyKpId((curr) => (curr === kpId ? null : curr));
+    }
+  };
+
+  const handleCancelNote = async (kpId: string) => {
+    const job = activeNoteJobs[kpId];
+    if (!job?.job_id) return;
+    setCancellingNoteKps((prev) => ({ ...prev, [kpId]: true }));
+    try {
+      const updated = await cancelAsyncJob(job.job_id);
+      if (updated.status === "cancelled") {
+        setActiveNoteJobs((prev) => {
+          const next = { ...prev };
+          delete next[kpId];
+          return next;
+        });
+      } else {
+        setActiveNoteJobs((prev) => ({ ...prev, [kpId]: updated }));
+      }
+    } catch (reason: unknown) {
+      setError(
+        reason instanceof Error
+          ? reason.message
+          : t("Failed to generate study note."),
+      );
+    } finally {
+      setCancellingNoteKps((prev) => {
+        const next = { ...prev };
+        delete next[kpId];
+        return next;
+      });
     }
   };
 
@@ -221,6 +346,9 @@ export default function TutorPrintableNotesPage() {
                   key={entry.kp_id}
                   entry={entry}
                   busy={busyKpId === entry.kp_id}
+                  activeJob={activeNoteJobs[entry.kp_id] ?? null}
+                  onCancel={() => void handleCancelNote(entry.kp_id)}
+                  cancelling={Boolean(cancellingNoteKps[entry.kp_id])}
                   onGenerate={(kpId, force) => void handleGenerate(kpId, force)}
                 />
               ))}

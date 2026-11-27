@@ -28,6 +28,7 @@ import {
 } from "@/lib/book-reader-navigation";
 import { browserStorage } from "@/shared/storage";
 import Tooltip from "@/shared/ui/Tooltip";
+import { AsyncJobView } from "@/components/shared/AsyncJobView";
 import BlockRenderer from "./blocks/BlockRenderer";
 import type { QuizAttemptArgs } from "./blocks/QuizBlock";
 import PageOutlineNav from "./PageOutlineNav";
@@ -93,6 +94,8 @@ export interface PageReaderProps {
   onQuizAttempt?: (block: Block, args: QuizAttemptArgs) => void;
   /** Reader asked for extra practice on a quiz they got wrong. */
   onRequestSupplement?: (block: Block) => void;
+  onCancelBlock?: (block: Block) => void;
+  onCancelPageOp?: (pageId: string, opType?: string) => void;
   supplementingBlockId?: string | null;
   onUpdateBody?: (block: Block, body: string) => Promise<void> | void;
   /** Previous quiz answers, so they survive leaving and returning. */
@@ -130,6 +133,8 @@ export default function PageReader({
   onOpenPage,
   onQuizAttempt,
   onRequestSupplement,
+  onCancelBlock,
+  onCancelPageOp,
   supplementingBlockId,
   onUpdateBody,
   attempts,
@@ -553,7 +558,20 @@ export default function PageReader({
         data-testid="chapter-scroll-container"
         className="flex-1 overflow-y-auto px-8 py-8"
       >
-        {(writing || hydrating) && page.blocks.length === 0 ? (
+        {page.status === "generating" &&
+        page.parent_page_id &&
+        page.blocks.length === 0 ? (
+          <div className="mx-auto w-full max-w-[78ch]">
+            <AsyncJobView
+              title={t("Generating deep-dive page…")}
+              onCancel={
+                onCancelPageOp
+                  ? () => onCancelPageOp(page.id, "deep_dive")
+                  : undefined
+              }
+            />
+          </div>
+        ) : (writing || hydrating) && page.blocks.length === 0 ? (
           <div className="mx-auto w-full max-w-[78ch]">
             <ActivityHeader
               orb="composing"
@@ -657,6 +675,7 @@ export default function PageReader({
                 <BlockRenderer
                   block={block}
                   onRegenerate={onRegenerateBlock}
+                  onCancel={onCancelBlock}
                   onDelete={onDeleteBlock}
                   onMove={onMoveBlock}
                   onChangeType={onChangeBlockType}

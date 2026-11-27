@@ -230,7 +230,7 @@ export function createTutorExam(
   pathId: string,
   payload: { kp_id?: string; session_id?: string } = {},
 ) {
-  return tutorJson<TutorExam>(
+  return tutorJson<{ job: AsyncJob }>(
     `/api/mastery-paths/topics/${encodeURIComponent(pathId)}/tutor/exam`,
     {
       method: "POST",
@@ -258,7 +258,7 @@ export function gradeTutorExam(
     session_id?: string;
   },
 ) {
-  return tutorJson<{ exam: TutorExam; topic: MasteryTopic }>(
+  return tutorJson<{ job: AsyncJob }>(
     `/api/mastery-paths/topics/${encodeURIComponent(pathId)}/tutor/exam/${encodeURIComponent(examId)}/grade`,
     {
       method: "POST",
@@ -273,7 +273,7 @@ export function verifyTutorReply(
   pathId: string,
   payload: { session_id: string; message_key: string; text: string; web_search?: boolean },
 ) {
-  return tutorJson<VerifyResult>(
+  return tutorJson<{ job: AsyncJob }>(
     `/api/mastery-paths/topics/${encodeURIComponent(pathId)}/tutor/verify`,
     {
       method: "POST",
@@ -307,7 +307,7 @@ export function stepTutorDiagnosis(
   pathId: string,
   payload: { answers?: string[]; finish?: boolean; restart?: boolean } = {},
 ) {
-  return tutorJson<{ diagnosis: TutorDiagnosis }>(
+  return tutorJson<{ job: AsyncJob }>(
     `/api/mastery-paths/topics/${encodeURIComponent(pathId)}/tutor/diagnose/step`,
     {
       method: "POST",
@@ -339,7 +339,7 @@ export function fetchTutorNotes(pathId: string) {
 }
 
 export function generateTutorNote(pathId: string, kpId: string, force = false) {
-  return tutorJson<{ path_id: string; kp_id: string; note: TutorNoteContent; updated_at: number }>(
+  return tutorJson<{ job: AsyncJob }>(
     `/api/mastery-paths/topics/${encodeURIComponent(pathId)}/tutor/notes/${encodeURIComponent(kpId)}`,
     {
       method: "POST",
@@ -394,13 +394,7 @@ export function fetchTutorReviewQueue() {
 }
 
 export function startSingleTutorReview(pathId: string, kpId: string) {
-  return tutorJson<{
-    path_id: string;
-    path_name: string;
-    kp_id: string;
-    kp_name: string;
-    q: string;
-  }>(
+  return tutorJson<{ job: AsyncJob }>(
     "/api/mastery-paths/tutor/reviews/item/start",
     {
       method: "POST",
@@ -417,17 +411,7 @@ export function submitSingleTutorReview(payload: {
   question: string;
   answer: string;
 }) {
-  return tutorJson<{
-    path_id: string;
-    kp_id: string;
-    kp_name: string;
-    score: number;
-    passed: boolean;
-    feedback: string;
-    recall: string;
-    evidence: string;
-    next_review_at: number;
-  }>(
+  return tutorJson<{ job: AsyncJob }>(
     "/api/mastery-paths/tutor/reviews/item/submit",
     {
       method: "POST",
@@ -439,7 +423,7 @@ export function submitSingleTutorReview(payload: {
 }
 
 export function startCrossReview(allowUnreviewed = true) {
-  return tutorJson<CrossReviewItem>(
+  return tutorJson<{ job: AsyncJob }>(
     "/api/mastery-paths/tutor/reviews/cross",
     {
       method: "POST",
@@ -451,7 +435,7 @@ export function startCrossReview(allowUnreviewed = true) {
 }
 
 export function submitCrossReview(crossId: string, answer: string) {
-  return tutorJson<CrossReviewItem>(
+  return tutorJson<{ job: AsyncJob }>(
     `/api/mastery-paths/tutor/reviews/cross/${encodeURIComponent(crossId)}/submit`,
     {
       method: "POST",

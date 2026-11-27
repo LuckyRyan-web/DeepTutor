@@ -112,6 +112,19 @@ class JobCancelledError(LearningStoreError):
     """Raised when a durable commit is blocked by a cancelled async job fence."""
 
 
+def _assert_job_not_cancelled(conn: sqlite3.Connection, job_id: str | None) -> None:
+    """Check cancel fence on the same SQLite connection as the pending write."""
+    target = str(job_id or "").strip()
+    if not target:
+        return
+    row = conn.execute(
+        "SELECT 1 FROM mastery_job_fences WHERE job_id = ? AND cancelled = 1",
+        (target,),
+    ).fetchone()
+    if row is not None:
+        raise JobCancelledError(f"Job {target} was cancelled before commit")
+
+
 class LearningTransaction:
     """Unit-of-work over one locked ``LearningProgress`` aggregate.
 
@@ -148,6 +161,64 @@ class LearningTransaction:
             (target,),
         ).fetchone()
         return row is not None
+
+    def update_tutor_exam_grade(
+        self,
+        exam_id: str,
+        *,
+        answers: list[str],
+        attachments: list[dict[str, Any]],
+        dims: dict[str, int],
+        score: int,
+        passed: bool,
+        gaps: list[str],
+        strengths: list[str],
+        evidence: str,
+        weakest: dict[str, Any],
+        reason: str,
+        judge_label: str = "",
+        job_id: str | None = None,
+    ) -> None:
+        """Grade row update on the open ``mutate`` connection (no separate commit)."""
+        if job_id and self.is_job_cancelled(job_id):
+            raise JobCancelledError(f"Job {job_id} was cancelled before committing exam grade")
+        now = time.time()
+        self._conn.execute(
+            """
+            UPDATE mastery_tutor_exams
+            SET status = 'graded',
+                answers_json = ?,
+                attachments_json = ?,
+                dims_json = ?,
+                score = ?,
+                passed = ?,
+                gaps_json = ?,
+                strengths_json = ?,
+                evidence = ?,
+                weakest_json = ?,
+                reason = ?,
+                judge_label = CASE WHEN ? != '' THEN ? ELSE judge_label END,
+                consumed_by_tutor = 0,
+                graded_at = ?
+            WHERE exam_id = ?
+            """,
+            (
+                json.dumps(answers, ensure_ascii=False),
+                json.dumps(attachments, ensure_ascii=False),
+                json.dumps(dims, ensure_ascii=False),
+                int(score),
+                1 if passed else 0,
+                json.dumps(gaps, ensure_ascii=False),
+                json.dumps(strengths, ensure_ascii=False),
+                str(evidence or ""),
+                json.dumps(weakest, ensure_ascii=False),
+                str(reason or ""),
+                str(judge_label or ""),
+                str(judge_label or ""),
+                now,
+                str(exam_id),
+            ),
+        )
 
     def emit(
         self,
@@ -2439,29 +2510,38 @@ class LearningStore:
         *,
         session_id: str = "",
         judge_label: str = "",
+        job_id: str | None = None,
     ) -> dict[str, Any]:
         path_id = self._validate_id(path_id)
         exam_id = f"exam_{uuid.uuid4().hex}"
         now = time.time()
         with self._connect() as conn:
-            conn.execute(
-                """
-                INSERT INTO mastery_tutor_exams (
-                    exam_id, path_id, kp_id, session_id, status,
-                    questions_json, judge_label, created_at
-                ) VALUES (?, ?, ?, ?, 'open', ?, ?, ?)
-                """,
-                (
-                    exam_id,
-                    path_id,
-                    str(kp_id),
-                    str(session_id or ""),
-                    json.dumps(questions, ensure_ascii=False),
-                    str(judge_label or ""),
-                    now,
-                ),
-            )
-            conn.commit()
+            if job_id:
+                conn.execute("BEGIN IMMEDIATE")
+            try:
+                _assert_job_not_cancelled(conn, job_id)
+                conn.execute(
+                    """
+                    INSERT INTO mastery_tutor_exams (
+                        exam_id, path_id, kp_id, session_id, status,
+                        questions_json, judge_label, created_at
+                    ) VALUES (?, ?, ?, ?, 'open', ?, ?, ?)
+                    """,
+                    (
+                        exam_id,
+                        path_id,
+                        str(kp_id),
+                        str(session_id or ""),
+                        json.dumps(questions, ensure_ascii=False),
+                        str(judge_label or ""),
+                        now,
+                    ),
+                )
+                conn.commit()
+            except Exception:
+                if job_id:
+                    conn.execute("ROLLBACK")
+                raise
         return self.get_tutor_exam(exam_id)  # type: ignore[return-value]
 
     def get_tutor_exam(self, exam_id: str) -> dict[str, Any] | None:
@@ -2539,46 +2619,59 @@ class LearningStore:
         weakest: dict[str, Any],
         reason: str,
         judge_label: str = "",
+        job_id: str | None = None,
+        conn: sqlite3.Connection | None = None,
     ) -> dict[str, Any] | None:
         now = time.time()
-        with self._connect() as conn:
-            conn.execute(
-                """
-                UPDATE mastery_tutor_exams
-                SET status = 'graded',
-                    answers_json = ?,
-                    attachments_json = ?,
-                    dims_json = ?,
-                    score = ?,
-                    passed = ?,
-                    gaps_json = ?,
-                    strengths_json = ?,
-                    evidence = ?,
-                    weakest_json = ?,
-                    reason = ?,
-                    judge_label = CASE WHEN ? != '' THEN ? ELSE judge_label END,
-                    consumed_by_tutor = 0,
-                    graded_at = ?
-                WHERE exam_id = ?
-                """,
-                (
-                    json.dumps(answers, ensure_ascii=False),
-                    json.dumps(attachments, ensure_ascii=False),
-                    json.dumps(dims, ensure_ascii=False),
-                    int(score),
-                    1 if passed else 0,
-                    json.dumps(gaps, ensure_ascii=False),
-                    json.dumps(strengths, ensure_ascii=False),
-                    str(evidence or ""),
-                    json.dumps(weakest, ensure_ascii=False),
-                    str(reason or ""),
-                    str(judge_label or ""),
-                    str(judge_label or ""),
-                    now,
-                    str(exam_id),
-                ),
-            )
-            conn.commit()
+        params = (
+            json.dumps(answers, ensure_ascii=False),
+            json.dumps(attachments, ensure_ascii=False),
+            json.dumps(dims, ensure_ascii=False),
+            int(score),
+            1 if passed else 0,
+            json.dumps(gaps, ensure_ascii=False),
+            json.dumps(strengths, ensure_ascii=False),
+            str(evidence or ""),
+            json.dumps(weakest, ensure_ascii=False),
+            str(reason or ""),
+            str(judge_label or ""),
+            str(judge_label or ""),
+            now,
+            str(exam_id),
+        )
+        sql = """
+            UPDATE mastery_tutor_exams
+            SET status = 'graded',
+                answers_json = ?,
+                attachments_json = ?,
+                dims_json = ?,
+                score = ?,
+                passed = ?,
+                gaps_json = ?,
+                strengths_json = ?,
+                evidence = ?,
+                weakest_json = ?,
+                reason = ?,
+                judge_label = CASE WHEN ? != '' THEN ? ELSE judge_label END,
+                consumed_by_tutor = 0,
+                graded_at = ?
+            WHERE exam_id = ?
+        """
+        if conn is not None:
+            _assert_job_not_cancelled(conn, job_id)
+            conn.execute(sql, params)
+            return None
+        with self._connect() as own_conn:
+            if job_id:
+                own_conn.execute("BEGIN IMMEDIATE")
+            try:
+                _assert_job_not_cancelled(own_conn, job_id)
+                own_conn.execute(sql, params)
+                own_conn.commit()
+            except Exception:
+                if job_id:
+                    own_conn.execute("ROLLBACK")
+                raise
         return self.get_tutor_exam(exam_id)
 
     def mark_tutor_exam_consumed(self, exam_id: str) -> None:
@@ -2638,36 +2731,45 @@ class LearningStore:
         rounds: list[dict[str, Any]],
         pending_ask: list[dict[str, Any]],
         profile: dict[str, Any] | None = None,
+        job_id: str | None = None,
     ) -> dict[str, Any]:
         path_id = self._validate_id(path_id)
         now = time.time()
         target_id = str(diag_id or f"diag_{uuid.uuid4().hex}")
         with self._connect() as conn:
-            conn.execute(
-                """
-                INSERT INTO mastery_tutor_diagnoses (
-                    diag_id, path_id, status, rounds_json, pending_ask_json,
-                    profile_json, created_at, updated_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-                ON CONFLICT(diag_id) DO UPDATE SET
-                    status = excluded.status,
-                    rounds_json = excluded.rounds_json,
-                    pending_ask_json = excluded.pending_ask_json,
-                    profile_json = excluded.profile_json,
-                    updated_at = excluded.updated_at
-                """,
-                (
-                    target_id,
-                    path_id,
-                    status,
-                    json.dumps(rounds, ensure_ascii=False),
-                    json.dumps(pending_ask, ensure_ascii=False),
-                    json.dumps(profile or {}, ensure_ascii=False),
-                    now,
-                    now,
-                ),
-            )
-            conn.commit()
+            if job_id:
+                conn.execute("BEGIN IMMEDIATE")
+            try:
+                _assert_job_not_cancelled(conn, job_id)
+                conn.execute(
+                    """
+                    INSERT INTO mastery_tutor_diagnoses (
+                        diag_id, path_id, status, rounds_json, pending_ask_json,
+                        profile_json, created_at, updated_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                    ON CONFLICT(diag_id) DO UPDATE SET
+                        status = excluded.status,
+                        rounds_json = excluded.rounds_json,
+                        pending_ask_json = excluded.pending_ask_json,
+                        profile_json = excluded.profile_json,
+                        updated_at = excluded.updated_at
+                    """,
+                    (
+                        target_id,
+                        path_id,
+                        status,
+                        json.dumps(rounds, ensure_ascii=False),
+                        json.dumps(pending_ask, ensure_ascii=False),
+                        json.dumps(profile or {}, ensure_ascii=False),
+                        now,
+                        now,
+                    ),
+                )
+                conn.commit()
+            except Exception:
+                if job_id:
+                    conn.execute("ROLLBACK")
+                raise
         return self.get_tutor_diagnosis(target_id)  # type: ignore[return-value]
 
     def get_tutor_diagnosis(self, diag_id: str) -> dict[str, Any] | None:
@@ -2714,21 +2816,31 @@ class LearningStore:
 
     # ---- Node notes ----
 
-    def save_tutor_note(self, path_id: str, kp_id: str, note: dict[str, Any]) -> dict[str, Any]:
+    def save_tutor_note(
+        self, path_id: str, kp_id: str, note: dict[str, Any], *, job_id: str | None = None
+    ) -> dict[str, Any]:
         path_id = self._validate_id(path_id)
         now = time.time()
         with self._connect() as conn:
-            conn.execute(
-                """
-                INSERT INTO mastery_tutor_notes (path_id, kp_id, note_json, created_at, updated_at)
-                VALUES (?, ?, ?, ?, ?)
-                ON CONFLICT(path_id, kp_id) DO UPDATE SET
-                    note_json = excluded.note_json,
-                    updated_at = excluded.updated_at
-                """,
-                (path_id, str(kp_id), json.dumps(note, ensure_ascii=False), now, now),
-            )
-            conn.commit()
+            if job_id:
+                conn.execute("BEGIN IMMEDIATE")
+            try:
+                _assert_job_not_cancelled(conn, job_id)
+                conn.execute(
+                    """
+                    INSERT INTO mastery_tutor_notes (path_id, kp_id, note_json, created_at, updated_at)
+                    VALUES (?, ?, ?, ?, ?)
+                    ON CONFLICT(path_id, kp_id) DO UPDATE SET
+                        note_json = excluded.note_json,
+                        updated_at = excluded.updated_at
+                    """,
+                    (path_id, str(kp_id), json.dumps(note, ensure_ascii=False), now, now),
+                )
+                conn.commit()
+            except Exception:
+                if job_id:
+                    conn.execute("ROLLBACK")
+                raise
         return self.get_tutor_note(path_id, kp_id)  # type: ignore[return-value]
 
     def get_tutor_note(self, path_id: str, kp_id: str) -> dict[str, Any] | None:
@@ -2775,30 +2887,39 @@ class LearningStore:
         session_id: str,
         message_key: str,
         result: dict[str, Any],
+        job_id: str | None = None,
     ) -> dict[str, Any]:
         path_id = self._validate_id(path_id)
         vid = f"ver_{uuid.uuid4().hex}"
         now = time.time()
         with self._connect() as conn:
-            conn.execute(
-                """
-                INSERT INTO mastery_tutor_verifications (
-                    verification_id, path_id, session_id, message_key, result_json, created_at
-                ) VALUES (?, ?, ?, ?, ?, ?)
-                ON CONFLICT(path_id, session_id, message_key) DO UPDATE SET
-                    result_json = excluded.result_json,
-                    created_at = excluded.created_at
-                """,
-                (
-                    vid,
-                    path_id,
-                    str(session_id or ""),
-                    str(message_key),
-                    json.dumps(result, ensure_ascii=False),
-                    now,
-                ),
-            )
-            conn.commit()
+            if job_id:
+                conn.execute("BEGIN IMMEDIATE")
+            try:
+                _assert_job_not_cancelled(conn, job_id)
+                conn.execute(
+                    """
+                    INSERT INTO mastery_tutor_verifications (
+                        verification_id, path_id, session_id, message_key, result_json, created_at
+                    ) VALUES (?, ?, ?, ?, ?, ?)
+                    ON CONFLICT(path_id, session_id, message_key) DO UPDATE SET
+                        result_json = excluded.result_json,
+                        created_at = excluded.created_at
+                    """,
+                    (
+                        vid,
+                        path_id,
+                        str(session_id or ""),
+                        str(message_key),
+                        json.dumps(result, ensure_ascii=False),
+                        now,
+                    ),
+                )
+                conn.commit()
+            except Exception:
+                if job_id:
+                    conn.execute("ROLLBACK")
+                raise
         return result
 
     def list_tutor_verifications(self, path_id: str, session_id: str) -> dict[str, dict[str, Any]]:
@@ -2840,19 +2961,28 @@ class LearningStore:
         kp_refs: list[dict[str, str]],
         question: str,
         bridge_hint: str,
+        job_id: str | None = None,
     ) -> dict[str, Any]:
         cross_id = f"cross_{uuid.uuid4().hex}"
         now = time.time()
         with self._connect() as conn:
-            conn.execute(
-                """
-                INSERT INTO mastery_cross_reviews (
-                    cross_id, kp_refs_json, question, bridge_hint, status, created_at
-                ) VALUES (?, ?, ?, ?, 'open', ?)
-                """,
-                (cross_id, json.dumps(kp_refs, ensure_ascii=False), question, bridge_hint, now),
-            )
-            conn.commit()
+            if job_id:
+                conn.execute("BEGIN IMMEDIATE")
+            try:
+                _assert_job_not_cancelled(conn, job_id)
+                conn.execute(
+                    """
+                    INSERT INTO mastery_cross_reviews (
+                        cross_id, kp_refs_json, question, bridge_hint, status, created_at
+                    ) VALUES (?, ?, ?, ?, 'open', ?)
+                    """,
+                    (cross_id, json.dumps(kp_refs, ensure_ascii=False), question, bridge_hint, now),
+                )
+                conn.commit()
+            except Exception:
+                if job_id:
+                    conn.execute("ROLLBACK")
+                raise
         return self.get_cross_review(cross_id)  # type: ignore[return-value]
 
     def get_cross_review(self, cross_id: str) -> dict[str, Any] | None:
@@ -2875,19 +3005,32 @@ class LearningStore:
         return self._cross_review_from_row(row)
 
     def finish_cross_review(
-        self, cross_id: str, *, answer: str, result: dict[str, Any]
+        self,
+        cross_id: str,
+        *,
+        answer: str,
+        result: dict[str, Any],
+        job_id: str | None = None,
     ) -> dict[str, Any] | None:
         now = time.time()
         with self._connect() as conn:
-            conn.execute(
-                """
-                UPDATE mastery_cross_reviews
-                SET status = 'done', answer = ?, result_json = ?, graded_at = ?
-                WHERE cross_id = ?
-                """,
-                (answer, json.dumps(result, ensure_ascii=False), now, str(cross_id)),
-            )
-            conn.commit()
+            if job_id:
+                conn.execute("BEGIN IMMEDIATE")
+            try:
+                _assert_job_not_cancelled(conn, job_id)
+                conn.execute(
+                    """
+                    UPDATE mastery_cross_reviews
+                    SET status = 'done', answer = ?, result_json = ?, graded_at = ?
+                    WHERE cross_id = ?
+                    """,
+                    (answer, json.dumps(result, ensure_ascii=False), now, str(cross_id)),
+                )
+                conn.commit()
+            except Exception:
+                if job_id:
+                    conn.execute("ROLLBACK")
+                raise
         return self.get_cross_review(cross_id)
 
     def delete_cross_review(self, cross_id: str) -> None:
@@ -2945,31 +3088,40 @@ class LearningStore:
         evidence: str = "",
         path_id: str | None = None,
         kp_id: str = "",
+        job_id: str | None = None,
     ) -> int:
         cleaned_note = str(note or "").strip()[:300]
         if not cleaned_note:
             return 0
         now = time.time()
         with self._connect() as conn:
-            cursor = conn.execute(
-                """
-                INSERT INTO mastery_learner_archive (
-                    type, note, evidence, path_id, kp_id,
-                    resolved, disabled, checked_at, created_at, updated_at
-                ) VALUES (?, ?, ?, ?, ?, 0, 0, ?, ?, ?)
-                """,
-                (
-                    str(entry_type),
-                    cleaned_note,
-                    str(evidence or "").strip()[:600],
-                    path_id,
-                    str(kp_id or ""),
-                    now,
-                    now,
-                    now,
-                ),
-            )
-            conn.commit()
+            if job_id:
+                conn.execute("BEGIN IMMEDIATE")
+            try:
+                _assert_job_not_cancelled(conn, job_id)
+                cursor = conn.execute(
+                    """
+                    INSERT INTO mastery_learner_archive (
+                        type, note, evidence, path_id, kp_id,
+                        resolved, disabled, checked_at, created_at, updated_at
+                    ) VALUES (?, ?, ?, ?, ?, 0, 0, ?, ?, ?)
+                    """,
+                    (
+                        str(entry_type),
+                        cleaned_note,
+                        str(evidence or "").strip()[:600],
+                        path_id,
+                        str(kp_id or ""),
+                        now,
+                        now,
+                        now,
+                    ),
+                )
+                conn.commit()
+            except Exception:
+                if job_id:
+                    conn.execute("ROLLBACK")
+                raise
             return int(cursor.lastrowid or 0)
 
     def list_archive_entries(

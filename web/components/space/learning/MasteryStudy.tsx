@@ -40,6 +40,14 @@ import { useMasteryOpening } from "@/hooks/useMasteryOpening";
 import { useMasteryStudySession } from "@/hooks/useMasteryStudySession";
 import { useMeasuredHeight } from "@/hooks/useMeasuredHeight";
 import { useResearchOutlineContinuation } from "@/hooks/useResearchOutlineContinuation";
+import { AsyncJobView } from "@/components/shared/AsyncJobView";
+import { useAsyncJob } from "@/hooks/useAsyncJob";
+import {
+  cancelAsyncJob,
+  fetchJob,
+  listAsyncJobs,
+  type AsyncJob,
+} from "@/lib/async-jobs-api";
 import {
   fetchMasteryAskHint,
   setMasterySessionMode as setMasterySessionMode_api,
@@ -621,7 +629,202 @@ export function MasteryStudy({
   >({});
   const [verifyingKey, setVerifyingKey] = useState<string | null>(null);
   const [verifyErrors, setVerifyErrors] = useState<Record<string, string>>({});
+  const [activeVerifyJobs, setActiveVerifyJobs] = useState<Record<string, AsyncJob>>(
+    {},
+  );
+  const [cancellingVerifyKeys, setCancellingVerifyKeys] = useState<
+    Record<string, boolean>
+  >({});
   const examCardRef = useRef<HTMLDivElement | null>(null);
+
+  const reloadCurrentExam = useCallback(async () => {
+    if (!isSocraticTutor || !activePoint?.id) return;
+    try {
+      const res = await fetchCurrentTutorExam(pathId, activePoint.id);
+      setOpenExam(res.open_exam);
+      setLatestGradedExam(res.latest_graded);
+    } catch {
+      // Keep current state on transient network error
+    }
+  }, [activePoint?.id, isSocraticTutor, pathId]);
+
+  const {
+    job: examCreateJob,
+    isRunning: examCreateRunning,
+    isCancelling: examCreateCancelling,
+    elapsedSec: examCreateElapsedSec,
+    attachJob: attachExamCreateJob,
+    cancel: cancelExamCreateJob,
+  } = useAsyncJob(null, {
+    onSucceeded: (job) => {
+      setTutorBannerError(null);
+      setOpenExam(job.result as TutorExam);
+      setLatestGradedExam(null);
+      queueMicrotask(() => {
+        examCardRef.current?.scrollIntoView({ behavior: "smooth", block: "nearest" });
+      });
+    },
+    onFailed: (job) => {
+      setTutorBannerError(job.error || t("Failed to create formal exam."));
+    },
+    onCancelled: () => {
+      setTutorBannerError(t("Exam generation was cancelled."));
+      void reloadCurrentExam();
+    },
+  });
+
+  const {
+    job: examGradeJob,
+    isRunning: examGradeRunning,
+    isCancelling: examGradeCancelling,
+    elapsedSec: examGradeElapsedSec,
+    attachJob: attachExamGradeJob,
+    cancel: cancelExamGradeJob,
+  } = useAsyncJob(null, {
+    onSucceeded: (job) => {
+      setTutorBannerError(null);
+      const payload = job.result as { exam: TutorExam; topic: MasteryTopic };
+      setOpenExam(null);
+      setLatestGradedExam(payload.exam);
+      setTopic(payload.topic);
+      void reloadCurrentExam();
+      refreshTopic();
+    },
+    onFailed: (job) => {
+      setTutorBannerError(job.error || t("Failed to grade exam submission."));
+      void reloadCurrentExam();
+      refreshTopic();
+    },
+    onCancelled: () => {
+      setTutorBannerError(t("Exam grading was cancelled."));
+      void reloadCurrentExam();
+      refreshTopic();
+    },
+  });
+
+  useEffect(() => {
+    if (!isSocraticTutor || !pathId) return;
+    let cancelled = false;
+    void (async () => {
+      try {
+        const [createJobs, gradeJobs] = await Promise.all([
+          listAsyncJobs({
+            status: "running",
+            scopePrefix: `tutor:exam_create:${pathId}:`,
+            limit: 100,
+          }),
+          listAsyncJobs({
+            status: "running",
+            scopePrefix: `tutor:exam_grade:${pathId}:`,
+            limit: 100,
+          }),
+        ]);
+        if (cancelled) return;
+        const createRunning = createJobs.find((j) => j.status === "running");
+        const gradeRunning = gradeJobs.find((j) => j.status === "running");
+        if (createRunning) attachExamCreateJob(createRunning);
+        if (gradeRunning) attachExamGradeJob(gradeRunning);
+      } catch {
+        // Best-effort recovery after refresh
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [
+    attachExamCreateJob,
+    attachExamGradeJob,
+    isSocraticTutor,
+    pathId,
+  ]);
+
+  const verifyScopePrefix = `tutor:verify:${pathId}:`;
+
+  useEffect(() => {
+    if (!isSocraticTutor || !pathId) return;
+    let cancelled = false;
+    void listAsyncJobs({
+      status: "running",
+      scopePrefix: verifyScopePrefix,
+      limit: 100,
+    })
+      .then((jobs) => {
+        if (cancelled) return;
+        const next: Record<string, AsyncJob> = {};
+        for (const job of jobs) {
+          if (!job.scope_key.startsWith(verifyScopePrefix)) continue;
+          const msgKey = job.scope_key.slice(verifyScopePrefix.length);
+          if (msgKey) next[msgKey] = job;
+        }
+        setActiveVerifyJobs((prev) => ({ ...prev, ...next }));
+      })
+      .catch(() => {
+        // Best-effort recovery after refresh
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [isSocraticTutor, pathId, verifyScopePrefix]);
+
+  useEffect(() => {
+    const running = Object.entries(activeVerifyJobs).filter(
+      ([, job]) => job.status === "running",
+    );
+    if (running.length === 0) return undefined;
+
+    let disposed = false;
+    const poll = () => {
+      void Promise.all(
+        running.map(async ([msgKey, job]) => {
+          try {
+            const updated = await fetchJob(job.job_id);
+            return { msgKey, job: updated };
+          } catch {
+            return null;
+          }
+        }),
+      ).then((results) => {
+        if (disposed) return;
+        setActiveVerifyJobs((prev) => {
+          const next = { ...prev };
+          for (const row of results) {
+            if (!row) continue;
+            const { msgKey, job } = row;
+            if (job.status === "succeeded") {
+              delete next[msgKey];
+              setVerifications((ver) => ({
+                ...ver,
+                [msgKey]: job.result as VerifyResult,
+              }));
+              setVerifyErrors((errs) => {
+                const cleaned = { ...errs };
+                delete cleaned[msgKey];
+                return cleaned;
+              });
+            } else if (job.status === "cancelled") {
+              delete next[msgKey];
+            } else if (job.status === "failed" || job.status === "interrupted") {
+              delete next[msgKey];
+              setVerifyErrors((errs) => ({
+                ...errs,
+                [msgKey]: job.error || t("Fact verification failed."),
+              }));
+            } else {
+              next[msgKey] = job;
+            }
+          }
+          return next;
+        });
+      });
+    };
+
+    poll();
+    const id = window.setInterval(poll, 1500);
+    return () => {
+      disposed = true;
+      window.clearInterval(id);
+    };
+  }, [activeVerifyJobs, t]);
 
   useEffect(() => {
     if (!isSocraticTutor || !activePoint?.id) return;
@@ -691,32 +894,35 @@ export function MasteryStudy({
       examCardRef.current?.scrollIntoView({ behavior: "smooth", block: "nearest" });
       return;
     }
-    setExamBusy(true);
+    if (examCreateRunning) return;
     try {
-      const created = await createTutorExam(pathId, {
+      const res = await createTutorExam(pathId, {
         kp_id: activePoint.id,
         session_id: state.sessionId ?? undefined,
       });
-      setOpenExam(created);
-      setLatestGradedExam(null);
-      queueMicrotask(() => {
-        examCardRef.current?.scrollIntoView({ behavior: "smooth", block: "nearest" });
-      });
+      attachExamCreateJob(res.job);
     } catch (reason: unknown) {
       setTutorBannerError(
         reason instanceof Error
           ? reason.message
           : t("Failed to create formal exam."),
       );
-    } finally {
-      setExamBusy(false);
     }
-  }, [activePoint, isSocraticTutor, openExam, pathId, state.sessionId, t]);
+  }, [
+    activePoint,
+    attachExamCreateJob,
+    examCreateRunning,
+    isSocraticTutor,
+    openExam,
+    pathId,
+    state.sessionId,
+    t,
+  ]);
 
   const handleGradeExam = useCallback(
     async (answers: string[], attachments: TutorExamAttachment[]) => {
       if (!openExam) return;
-      setExamBusy(true);
+      if (examGradeRunning) return;
       setTutorBannerError(null);
       try {
         const res = await gradeTutorExam(pathId, openExam.exam_id, {
@@ -724,21 +930,23 @@ export function MasteryStudy({
           attachments,
           session_id: state.sessionId ?? undefined,
         });
-        setOpenExam(null);
-        setLatestGradedExam(res.exam);
-        setTopic(res.topic);
-        refreshTopic();
+        attachExamGradeJob(res.job);
       } catch (reason: unknown) {
         setTutorBannerError(
           reason instanceof Error
             ? reason.message
             : t("Failed to grade exam submission."),
         );
-      } finally {
-        setExamBusy(false);
       }
     },
-    [openExam, pathId, refreshTopic, setTopic, state.sessionId, t],
+    [
+      attachExamGradeJob,
+      examGradeRunning,
+      openExam,
+      pathId,
+      state.sessionId,
+      t,
+    ],
   );
 
   const handleFocusNode = useCallback(
@@ -795,7 +1003,7 @@ export function MasteryStudy({
           text: stripTutorStatusLine(text),
           web_search: Boolean(topic?.tutor_config?.web_search_enabled),
         });
-        setVerifications((prev) => ({ ...prev, [msgKey]: res }));
+        setActiveVerifyJobs((prev) => ({ ...prev, [msgKey]: res.job }));
       } catch (reason: unknown) {
         setVerifyErrors((prev) => ({
           ...prev,
@@ -809,6 +1017,41 @@ export function MasteryStudy({
       }
     },
     [isSocraticTutor, pathId, state.sessionId, t, topic?.tutor_config?.web_search_enabled],
+  );
+
+  const handleCancelVerify = useCallback(
+    async (msgKey: string) => {
+      const job = activeVerifyJobs[msgKey];
+      if (!job?.job_id) return;
+      setCancellingVerifyKeys((prev) => ({ ...prev, [msgKey]: true }));
+      try {
+        const updated = await cancelAsyncJob(job.job_id);
+        if (updated.status === "cancelled") {
+          setActiveVerifyJobs((prev) => {
+            const next = { ...prev };
+            delete next[msgKey];
+            return next;
+          });
+        } else {
+          setActiveVerifyJobs((prev) => ({ ...prev, [msgKey]: updated }));
+        }
+      } catch (reason: unknown) {
+        setVerifyErrors((prev) => ({
+          ...prev,
+          [msgKey]:
+            reason instanceof Error
+              ? reason.message
+              : t("Fact verification failed."),
+        }));
+      } finally {
+        setCancellingVerifyKeys((prev) => {
+          const next = { ...prev };
+          delete next[msgKey];
+          return next;
+        });
+      }
+    },
+    [activeVerifyJobs, t],
   );
 
   if (!topic && !topicError) {
@@ -850,6 +1093,7 @@ export function MasteryStudy({
     latestGradedExam.kp_id === activePoint?.id
       ? latestGradedExam
       : null;
+  const examBusyState = examBusy || examCreateRunning || examGradeRunning;
 
   const displayName = topicDisplayName(topic, t);
   const waypoint = currentWaypoint(topic, displayName, t);
@@ -1026,7 +1270,7 @@ export function MasteryStudy({
                     topic={topic}
                     activePoint={activePoint}
                     hasOpenExam={Boolean(visibleOpenExam)}
-                    examLoading={examBusy}
+                    examLoading={examBusyState}
                     onStartExam={() => void handleStartExam()}
                     onOpenMap={() => setMapModalOpen(true)}
                     onUpdateConfig={handleUpdateTutorConfig}
@@ -1179,6 +1423,9 @@ export function MasteryStudy({
                                   result={verifications[msgKey] ?? null}
                                   busy={verifyingKey === msgKey}
                                   error={verifyErrors[msgKey] ?? null}
+                                  activeJob={activeVerifyJobs[msgKey] ?? null}
+                                  onCancel={() => void handleCancelVerify(msgKey)}
+                                  cancelling={Boolean(cancellingVerifyKeys[msgKey])}
                                   onVerify={() =>
                                     void handleVerifyMessage(msgKey, msg.content)
                                   }
@@ -1190,11 +1437,52 @@ export function MasteryStudy({
                     />
                   </div>
                 )}
-                {isSocraticTutor && visibleOpenExam && (
+                {isSocraticTutor && (examCreateRunning || examGradeRunning) && (
+                  <div ref={examCardRef}>
+                    <AsyncJobView
+                      title={
+                        examGradeRunning
+                          ? t("Grading exam submission…")
+                          : t("Generating independent exam…")
+                      }
+                      stage={
+                        examGradeRunning
+                          ? examGradeJob?.stage
+                          : examCreateJob?.stage
+                      }
+                      startedAt={
+                        examGradeRunning
+                          ? examGradeJob?.created_at
+                          : examCreateJob?.created_at
+                      }
+                      elapsedSec={
+                        examGradeRunning
+                          ? examGradeElapsedSec
+                          : examCreateElapsedSec
+                      }
+                      onCancel={() =>
+                        void (
+                          examGradeRunning
+                            ? cancelExamGradeJob()
+                            : cancelExamCreateJob()
+                        )
+                      }
+                      cancelling={
+                        examGradeRunning
+                          ? examGradeCancelling
+                          : examCreateCancelling
+                      }
+                    />
+                  </div>
+                )}
+                {isSocraticTutor &&
+                  visibleOpenExam &&
+                  !examCreateRunning &&
+                  !examGradeRunning && (
                   <div ref={examCardRef}>
                     <TutorExamCard
                       exam={visibleOpenExam}
-                      busy={examBusy}
+                      busy={examBusyState}
                       onSubmit={(answers, attachments) =>
                         void handleGradeExam(answers, attachments)
                       }

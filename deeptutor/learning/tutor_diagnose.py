@@ -122,6 +122,8 @@ async def diagnose_step(
     finish: bool = False,
     restart: bool = False,
     language: str = "zh",
+    job_id: str | None = None,
+    on_stage: Any | None = None,
 ) -> dict[str, Any]:
     """Advance one round of adaptive diagnostic questioning or finalize profile."""
     progress = await asyncio.to_thread(store.load, path_id)
@@ -152,15 +154,6 @@ async def diagnose_step(
         ]
         rounds.append({"items": items})
         pending_ask = []
-        await asyncio.to_thread(
-            store.save_tutor_diagnosis,
-            path_id,
-            diag_id=diag_id,
-            status="diagnosing",
-            rounds=rounds,
-            pending_ask=[],
-            profile={},
-        )
 
     # If round 1 already exists with pending questions and caller didn't supply answers, resume UI.
     if pending_ask and answers is None and not finish:
@@ -201,6 +194,10 @@ async def diagnose_step(
         lines.append("盯着上一轮的答案决定：往深探还是往浅退，或者已经够了直接收口。")
 
     llm_cfg, _ = resolve_tutor_llm(progress.tutor_config.grader_llm, prefer_task=True)
+    if on_stage is not None:
+        maybe = on_stage("llm_diagnose")
+        if asyncio.iscoroutine(maybe):
+            await maybe
     raw = await complete_tutor_json(
         llm_cfg,
         system=tutor_prompt("diagnose", language),
@@ -219,6 +216,7 @@ async def diagnose_step(
             rounds=rounds,
             pending_ask=[],
             profile=profile,
+            job_id=job_id,
         )
 
     ask = normalize_diag_ask(raw.get("ask"), language=language)
@@ -231,6 +229,7 @@ async def diagnose_step(
             rounds=rounds,
             pending_ask=ask,
             profile={},
+            job_id=job_id,
         )
 
     if isinstance(raw.get("profile"), dict):
@@ -251,6 +250,7 @@ async def diagnose_step(
         rounds=rounds,
         pending_ask=[],
         profile=profile,
+        job_id=job_id,
     )
 
 

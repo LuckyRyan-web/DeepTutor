@@ -28,6 +28,20 @@ def _poll_job(job_service: AsyncJobService, job_id: str, timeout: float = 8.0) -
     return job or {"status": "missing", "job_id": job_id}
 
 
+def _post_tutor_job(client: TestClient, job_service: AsyncJobService, url: str, payload: dict | None = None) -> dict:
+    resp = client.post(url, json=payload if payload is not None else {})
+    if resp.status_code != 202:
+        raise AssertionError(f"expected 202 from {url}, got {resp.status_code}: {resp.text}")
+    job_id = resp.json()["job"]["job_id"]
+    job = _poll_job(job_service, job_id)
+    if job.get("status") != "succeeded":
+        raise AssertionError(f"job {job_id} ended as {job.get('status')!r}: {job}")
+    result = job.get("result")
+    if not isinstance(result, dict):
+        raise AssertionError(f"job {job_id} missing result dict: {job}")
+    return result
+
+
 class TestTutorApiEndToEnd(unittest.TestCase):
     def test_full_private_tutor_lifecycle_via_rest_api(self) -> None:
         tmp = Path(tempfile.mkdtemp())
@@ -180,16 +194,16 @@ class TestTutorApiEndToEnd(unittest.TestCase):
                 self.assertEqual(create_res.json()["pedagogy_mode"], "socratic_tutor")
 
                 # 2. Diagnosis 2 rounds -> Build DAG
-                d1 = client.post(f"/api/mastery-paths/topics/{path_id}/tutor/diagnose/step", json={})
-                self.assertEqual(d1.status_code, 200, d1.text)
-                self.assertEqual(d1.json()["diagnosis"]["status"], "diagnosing")
+                d1 = _post_tutor_job(client, _job_service(), f"/api/mastery-paths/topics/{path_id}/tutor/diagnose/step")
+                self.assertEqual(d1["diagnosis"]["status"], "diagnosing")
 
-                d2 = client.post(
-                f"/api/mastery-paths/topics/{path_id}/tutor/diagnose/step",
-                json={"answers": ["本地缓存", "不太清楚"]},
+                d2 = _post_tutor_job(
+                    client,
+                    _job_service(),
+                    f"/api/mastery-paths/topics/{path_id}/tutor/diagnose/step",
+                    {"answers": ["本地缓存", "不太清楚"]},
                 )
-                self.assertEqual(d2.status_code, 200, d2.text)
-                self.assertEqual(d2.json()["diagnosis"]["status"], "ready")
+                self.assertEqual(d2["diagnosis"]["status"], "ready")
 
                 built = client.post(f"/api/mastery-paths/topics/{path_id}/tutor/diagnose/build", json={})
                 self.assertEqual(built.status_code, 202, built.text)
@@ -212,10 +226,9 @@ class TestTutorApiEndToEnd(unittest.TestCase):
                 self.assertIn("私教", override_fail.json()["detail"])
 
                 # 4. Generate exam -> check current(open_exam) -> grade fail -> check current(latest_graded)
-                ex1 = client.post(f"/api/mastery-paths/topics/{path_id}/tutor/exam", json={})
-                self.assertEqual(ex1.status_code, 200, ex1.text)
-                exam1_id = ex1.json()["exam_id"]
-                self.assertEqual(len(ex1.json()["questions"]), 3)
+                ex1 = _post_tutor_job(client, _job_service(), f"/api/mastery-paths/topics/{path_id}/tutor/exam")
+                exam1_id = ex1["exam_id"]
+                self.assertEqual(len(ex1["questions"]), 3)
 
                 curr_open = client.get(
                 f"/api/mastery-paths/topics/{path_id}/tutor/exam/current",
@@ -225,15 +238,16 @@ class TestTutorApiEndToEnd(unittest.TestCase):
                 self.assertEqual(curr_open.json()["open_exam"]["exam_id"], exam1_id)
                 self.assertIsNone(curr_open.json()["latest_graded"])
 
-                g1 = client.post(
-                f"/api/mastery-paths/topics/{path_id}/tutor/exam/{exam1_id}/grade",
-                json={"answers": ["max-age 控制本地缓存", "第 70 秒过期", "不知道"]},
+                g1 = _post_tutor_job(
+                    client,
+                    _job_service(),
+                    f"/api/mastery-paths/topics/{path_id}/tutor/exam/{exam1_id}/grade",
+                    {"answers": ["max-age 控制本地缓存", "第 70 秒过期", "不知道"]},
                 )
-                self.assertEqual(g1.status_code, 200, g1.text)
-                self.assertFalse(g1.json()["exam"]["passed"])
-                self.assertEqual(g1.json()["exam"]["score"], 81)
-                self.assertEqual(g1.json()["exam"]["weakest"]["key"], "discrimination")
-                self.assertFalse(g1.json()["topic"]["map"]["modules"][0]["knowledge_points"][1]["unlocked"])
+                self.assertFalse(g1["exam"]["passed"])
+                self.assertEqual(g1["exam"]["score"], 81)
+                self.assertEqual(g1["exam"]["weakest"]["key"], "discrimination")
+                self.assertFalse(g1["topic"]["map"]["modules"][0]["knowledge_points"][1]["unlocked"])
 
                 curr_graded = client.get(
                 f"/api/mastery-paths/topics/{path_id}/tutor/exam/current",
@@ -246,16 +260,23 @@ class TestTutorApiEndToEnd(unittest.TestCase):
                 self.assertFalse(curr_graded.json()["latest_graded"]["passed"])
 
                 # 5. Re-exam & pass -> unlocks kp2, generates note, resolves kp1 mistake
-                ex2 = client.post(f"/api/mastery-paths/topics/{path_id}/tutor/exam", json={})
-                exam2_id = ex2.json()["exam_id"]
-                g2 = client.post(
-                f"/api/mastery-paths/topics/{path_id}/tutor/exam/{exam2_id}/grade",
-                json={"answers": ["max-age 控制本地新鲜期", "第 70 秒超过 60 秒窗口会发起验证请求", "A 错，过期前命中本地"]},
+                ex2 = _post_tutor_job(client, _job_service(), f"/api/mastery-paths/topics/{path_id}/tutor/exam")
+                exam2_id = ex2["exam_id"]
+                g2 = _post_tutor_job(
+                    client,
+                    _job_service(),
+                    f"/api/mastery-paths/topics/{path_id}/tutor/exam/{exam2_id}/grade",
+                    {
+                        "answers": [
+                            "max-age 控制本地新鲜期",
+                            "第 70 秒超过 60 秒窗口会发起验证请求",
+                            "A 错，过期前命中本地",
+                        ]
+                    },
                 )
-                self.assertEqual(g2.status_code, 200, g2.text)
-                self.assertTrue(g2.json()["exam"]["passed"])
-                self.assertEqual(g2.json()["topic"]["next"]["knowledge_point_id"], kp2_id)
-                self.assertTrue(g2.json()["topic"]["map"]["modules"][0]["knowledge_points"][1]["unlocked"])
+                self.assertTrue(g2["exam"]["passed"])
+                self.assertEqual(g2["topic"]["next"]["knowledge_point_id"], kp2_id)
+                self.assertTrue(g2["topic"]["map"]["modules"][0]["knowledge_points"][1]["unlocked"])
 
                 # 6. Verify cached note + Markdown export
                 notes_res = client.get(f"/api/mastery-paths/topics/{path_id}/tutor/notes")
@@ -268,45 +289,49 @@ class TestTutorApiEndToEnd(unittest.TestCase):
                 self.assertIn("你当时卡在哪", export_res.json()["markdown"])
 
                 # 7. On-demand fact verification sorts contradicted first & caches
-                ver_res = client.post(
-                f"/api/mastery-paths/topics/{path_id}/tutor/verify",
-                json={
-                    "session_id": "s1",
-                    "message_key": "m1",
-                    "text": "no-store 禁止本地落盘缓存，而 max-age 默认值为 3600 秒。",
-                },
+                ver_payload = _post_tutor_job(
+                    client,
+                    _job_service(),
+                    f"/api/mastery-paths/topics/{path_id}/tutor/verify",
+                    {
+                        "session_id": "s1",
+                        "message_key": "m1",
+                        "text": "no-store 禁止本地落盘缓存，而 max-age 默认值为 3600 秒。",
+                    },
                 )
-                self.assertEqual(ver_res.status_code, 200, ver_res.text)
-                self.assertEqual(ver_res.json()["summary"]["level"], "bad")
-                self.assertEqual(ver_res.json()["claims"][0]["verdict"], "contradicted")
+                self.assertEqual(ver_payload["summary"]["level"], "bad")
+                self.assertEqual(ver_payload["claims"][0]["verdict"], "contradicted")
 
                 # 8. Test discarding an open exam vs failing to delete a graded exam, then pass kp2 & cross-review
-                ex_open = client.post(f"/api/mastery-paths/topics/{path_id}/tutor/exam", json={})
-                self.assertEqual(ex_open.status_code, 200, ex_open.text)
-                open_id = ex_open.json()["exam_id"]
+                ex_open = _post_tutor_job(client, _job_service(), f"/api/mastery-paths/topics/{path_id}/tutor/exam")
+                open_id = ex_open["exam_id"]
                 del_open = client.delete(f"/api/mastery-paths/topics/{path_id}/tutor/exam/{open_id}")
                 self.assertEqual(del_open.status_code, 200)
                 del_graded = client.delete(f"/api/mastery-paths/topics/{path_id}/tutor/exam/{exam2_id}")
                 self.assertEqual(del_graded.status_code, 404)
 
-                ex3 = client.post(f"/api/mastery-paths/topics/{path_id}/tutor/exam", json={})
-                g3 = client.post(
-                f"/api/mastery-paths/topics/{path_id}/tutor/exam/{ex3.json()['exam_id']}/grade",
-                json={"answers": ["ETag 用于协商", "Cache-Control: no-cache + ETag", "B 错"]},
+                ex3 = _post_tutor_job(client, _job_service(), f"/api/mastery-paths/topics/{path_id}/tutor/exam")
+                g3 = _post_tutor_job(
+                    client,
+                    _job_service(),
+                    f"/api/mastery-paths/topics/{path_id}/tutor/exam/{ex3['exam_id']}/grade",
+                    {"answers": ["ETag 用于协商", "Cache-Control: no-cache + ETag", "B 错"]},
                 )
-                self.assertTrue(g3.json()["exam"]["passed"])
+                self.assertTrue(g3["exam"]["passed"])
 
-                cross_start = client.post("/api/mastery-paths/tutor/reviews/cross", json={"allow_unreviewed": True})
-                self.assertEqual(cross_start.status_code, 200, cross_start.text)
-                cross_id = cross_start.json()["cross_id"]
-                self.assertEqual(cross_start.json()["nodes"], [])  # node titles hidden during exam
-
-                cross_sub = client.post(
-                f"/api/mastery-paths/tutor/reviews/cross/{cross_id}/submit",
-                json={"answer": "分别写了 max-age 和 ETag 的定义，没写过期后发条件请求"},
+                cross_start = _post_tutor_job(
+                    client, _job_service(), "/api/mastery-paths/tutor/reviews/cross", {"allow_unreviewed": True}
                 )
-                self.assertEqual(cross_sub.status_code, 200, cross_sub.text)
-                res = cross_sub.json()["result"]
+                cross_id = cross_start["cross_id"]
+                self.assertEqual(cross_start["nodes"], [])  # node titles hidden during exam
+
+                cross_sub = _post_tutor_job(
+                    client,
+                    _job_service(),
+                    f"/api/mastery-paths/tutor/reviews/cross/{cross_id}/submit",
+                    {"answer": "分别写了 max-age 和 ETag 的定义，没写过期后发条件请求"},
+                )
+                res = cross_sub["result"]
                 self.assertFalse(res["bridged"])
                 # Hard code cap at 70 when unbridged despite raw scores (92, 88)!
                 self.assertEqual(res["scores"], {"a": 70, "b": 70})
@@ -362,25 +387,27 @@ class TestTutorApiEndToEnd(unittest.TestCase):
                 self.assertEqual(queue_res.status_code, 200)
                 self.assertEqual(queue_res.json()["mastered_count"], 2)
 
-                rev_start = client.post(
-                "/api/mastery-paths/tutor/reviews/item/start",
-                json={"path_id": path_id, "kp_id": kp1_id},
+                rev_start = _post_tutor_job(
+                    client,
+                    _job_service(),
+                    "/api/mastery-paths/tutor/reviews/item/start",
+                    {"path_id": path_id, "kp_id": kp1_id},
                 )
-                self.assertEqual(rev_start.status_code, 200, rev_start.text)
-                self.assertIn("q", rev_start.json())
+                self.assertIn("q", rev_start)
 
-                rev_sub = client.post(
-                "/api/mastery-paths/tutor/reviews/item/submit",
-                json={
-                    "path_id": path_id,
-                    "kp_id": kp1_id,
-                    "question": rev_start.json()["q"],
-                    "answer": "超过 120 秒后触发条件请求验证",
-                },
+                rev_sub = _post_tutor_job(
+                    client,
+                    _job_service(),
+                    "/api/mastery-paths/tutor/reviews/item/submit",
+                    {
+                        "path_id": path_id,
+                        "kp_id": kp1_id,
+                        "question": rev_start["q"],
+                        "answer": "超过 120 秒后触发条件请求验证",
+                    },
                 )
-                self.assertEqual(rev_sub.status_code, 200, rev_sub.text)
-                self.assertEqual(rev_sub.json()["score"], 86)
-                self.assertTrue(rev_sub.json()["passed"])
+                self.assertEqual(rev_sub["score"], 86)
+                self.assertTrue(rev_sub["passed"])
 
                 cross_hist = client.get("/api/mastery-paths/tutor/reviews/cross/history")
                 self.assertEqual(cross_hist.status_code, 200)

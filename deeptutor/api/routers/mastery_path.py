@@ -37,7 +37,8 @@ from deeptutor.learning.objective_relations import (
 )
 from deeptutor.learning.service import LearningService
 from deeptutor.learning.storage import JobCancelledError, LearningStore
-from deeptutor.services.async_jobs import get_async_job_service
+from deeptutor.multi_user.context import get_current_user
+from deeptutor.services.async_jobs import AsyncJobConflictError, get_async_job_service
 from deeptutor.learning.topic_generation import MAX_MODULE_LIMIT
 from deeptutor.services.settings.interface_settings import get_response_language
 from deeptutor.utils.json_parser import parse_json_response
@@ -246,6 +247,27 @@ async def _exclusive_path_mutation(book_id: str):
             book_id,
             turn_id=operation_id,
         )
+
+
+def _job_on_cancel(store: LearningStore, path_id: str):
+    def _on_cancel(job_id: str) -> None:
+        store.mark_job_cancelled(job_id, path_id)
+
+    return _on_cancel
+
+
+async def _job_stage(job_id: str, stage: str) -> None:
+    await asyncio.to_thread(get_async_job_service().update_stage, job_id, stage)
+
+
+def _raise_job_start_error(exc: Exception) -> None:
+    if isinstance(exc, AsyncJobConflictError):
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    if isinstance(exc, (KeyError, ValueError)):
+        raise HTTPException(
+            status_code=404 if isinstance(exc, KeyError) else 400, detail=str(exc)
+        ) from exc
+    raise exc
 
 
 # ── Request models ───────────────────────────────────────────────────────────
@@ -1502,8 +1524,12 @@ class GenerateFromReadingRequest(BaseModel):
     material_ids: list[str] = Field(default_factory=list, max_length=20)
 
 
-@router.post("/progress/{book_id}/generate-from-notebook", status_code=202)
-async def generate_from_notebook(book_id: str, body: GenerateFromNotebookRequest):
+async def _start_outline_generation(
+    book_id: str,
+    body: GenerateFromNotebookRequest,
+    *,
+    progress_meta: dict[str, Any] | None = None,
+) -> dict[str, Any]:
     _validate_book_id(book_id)
     if not body.records:
         raise HTTPException(status_code=400, detail="No records provided")
@@ -1550,8 +1576,22 @@ async def generate_from_notebook(book_id: str, body: GenerateFromNotebookRequest
         except JobCancelledError:
             raise asyncio.CancelledError() from None
 
-    job = jobs.start_job(scope_key, "mastery_generate_outline", _runner, on_cancel=_on_cancel)
+    try:
+        job = jobs.start_job(
+            scope_key,
+            "mastery_generate_outline",
+            _runner,
+            on_cancel=_on_cancel,
+            progress_meta=progress_meta,
+        )
+    except AsyncJobConflictError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
     return {"job": job}
+
+
+@router.post("/progress/{book_id}/generate-from-notebook", status_code=202)
+async def generate_from_notebook(book_id: str, body: GenerateFromNotebookRequest):
+    return await _start_outline_generation(book_id, body)
 
 
 @router.post("/progress/{book_id}/generate-from-reading", status_code=202)
@@ -1574,12 +1614,13 @@ async def generate_from_reading(book_id: str, body: GenerateFromReadingRequest):
         raise
     if not records:
         raise HTTPException(status_code=400, detail="No records provided")
-    return await generate_from_notebook(
+    return await _start_outline_generation(
         book_id,
         GenerateFromNotebookRequest(
             notebook_id=f"reading:{body.workspace_id}",
             records=[NotebookRecordInput(**record) for record in records],
         ),
+        progress_meta={"workspace_id": body.workspace_id, "book_id": book_id},
     )
 
 
@@ -1763,53 +1804,101 @@ async def get_current_tutor_exam(path_id: str, kp_id: str | None = None):
     return {"open_exam": open_exam, "latest_graded": latest_graded}
 
 
-@router.post("/topics/{path_id}/tutor/exam")
+@router.post("/topics/{path_id}/tutor/exam", status_code=202)
 async def create_tutor_exam_route(path_id: str, body: TutorExamCreateRequest):
     _validate_book_id(path_id)
-    from deeptutor.learning.tutor_exam import generate_exam
+    from deeptutor.learning.tutor_exam import _resolve_target_kp, generate_exam
 
     store = LearningStore()
+    progress = await asyncio.to_thread(store.load, path_id)
+    if progress is None:
+        raise HTTPException(status_code=404, detail="Mastery topic not found")
     try:
-        return await generate_exam(
-            store,
-            path_id,
-            kp_id=body.kp_id,
-            session_id=body.session_id,
-            language=get_response_language(),
+        kp = _resolve_target_kp(progress, body.kp_id)
+    except (KeyError, ValueError) as exc:
+        _raise_job_start_error(exc)
+
+    scope_key = f"tutor:exam_create:{path_id}:{kp.id}"
+    language = get_response_language()
+    jobs = get_async_job_service()
+
+    async def _runner(job_id: str) -> dict[str, Any]:
+        try:
+            return await generate_exam(
+                store,
+                path_id,
+                kp_id=kp.id,
+                session_id=body.session_id,
+                language=language,
+                job_id=job_id,
+                on_stage=lambda stage: _job_stage(job_id, stage),
+            )
+        except JobCancelledError:
+            raise asyncio.CancelledError() from None
+
+    try:
+        job = jobs.start_job(
+            scope_key,
+            "tutor_exam_create",
+            _runner,
+            on_cancel=_job_on_cancel(store, path_id),
         )
-    except KeyError as exc:
-        raise HTTPException(status_code=404, detail=str(exc)) from exc
-    except ValueError as exc:
-        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except AsyncJobConflictError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    except (KeyError, ValueError) as exc:
+        _raise_job_start_error(exc)
     except Exception as exc:
         raise HTTPException(status_code=502, detail=f"出题失败: {exc}") from exc
+    return {"job": job}
 
 
-@router.post("/topics/{path_id}/tutor/exam/{exam_id}/grade")
+@router.post("/topics/{path_id}/tutor/exam/{exam_id}/grade", status_code=202)
 async def grade_tutor_exam_route(path_id: str, exam_id: str, body: TutorExamGradeRequest):
     _validate_book_id(path_id)
     from deeptutor.learning.tutor_exam import grade_exam
 
     store = LearningStore()
+    exam = await asyncio.to_thread(store.get_tutor_exam, exam_id)
+    if exam is None or exam["path_id"] != path_id:
+        raise HTTPException(status_code=404, detail="Open tutor exam not found")
+    scope_key = f"tutor:exam_grade:{path_id}:{exam_id}"
+    language = get_response_language()
+    jobs = get_async_job_service()
+
+    async def _runner(job_id: str) -> dict[str, Any]:
+        try:
+            async with _exclusive_path_mutation(path_id):
+                result = await grade_exam(
+                    store,
+                    path_id,
+                    exam_id,
+                    answers=body.answers,
+                    attachments=body.attachments,
+                    session_id=body.session_id,
+                    language=language,
+                    job_id=job_id,
+                    on_stage=lambda stage: _job_stage(job_id, stage),
+                )
+            topic = await asyncio.to_thread(_topic_payload, store, path_id)
+            return {"exam": result, "topic": topic}
+        except JobCancelledError:
+            raise asyncio.CancelledError() from None
+
     try:
-        async with _exclusive_path_mutation(path_id):
-            result = await grade_exam(
-                store,
-                path_id,
-                exam_id,
-                answers=body.answers,
-                attachments=body.attachments,
-                session_id=body.session_id,
-                language=get_response_language(),
-            )
-        topic = await asyncio.to_thread(_topic_payload, store, path_id)
-        return {"exam": result, "topic": topic}
-    except KeyError as exc:
-        raise HTTPException(status_code=404, detail=str(exc)) from exc
-    except ValueError as exc:
-        raise HTTPException(status_code=400, detail=str(exc)) from exc
+        job = jobs.start_job(
+            scope_key,
+            "tutor_exam_grade",
+            _runner,
+            on_cancel=_job_on_cancel(store, path_id),
+            conflict_if_running=True,
+        )
+    except AsyncJobConflictError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    except (KeyError, ValueError) as exc:
+        _raise_job_start_error(exc)
     except Exception as exc:
         raise HTTPException(status_code=502, detail=f"判分失败: {exc}") from exc
+    return {"job": job}
 
 
 @router.delete("/topics/{path_id}/tutor/exam/{exam_id}")
@@ -1830,28 +1919,49 @@ async def list_tutor_exam_history(path_id: str, kp_id: str | None = None):
     return {"exams": exams}
 
 
-@router.post("/topics/{path_id}/tutor/verify")
+@router.post("/topics/{path_id}/tutor/verify", status_code=202)
 async def verify_tutor_reply_route(path_id: str, body: TutorVerifyRequest):
     _validate_book_id(path_id)
     from deeptutor.learning.tutor_verify import verify_tutor_reply
 
     store = LearningStore()
+    progress = await asyncio.to_thread(store.load, path_id)
+    if progress is None:
+        raise HTTPException(status_code=404, detail="Mastery topic not found")
+    scope_key = f"tutor:verify:{path_id}:{body.message_key}"
+    language = get_response_language()
+    jobs = get_async_job_service()
+
+    async def _runner(job_id: str) -> dict[str, Any]:
+        try:
+            return await verify_tutor_reply(
+                store,
+                path_id,
+                session_id=body.session_id,
+                message_key=body.message_key,
+                text=body.text,
+                web_search=body.web_search,
+                language=language,
+                job_id=job_id,
+                on_stage=lambda stage: _job_stage(job_id, stage),
+            )
+        except JobCancelledError:
+            raise asyncio.CancelledError() from None
+
     try:
-        return await verify_tutor_reply(
-            store,
-            path_id,
-            session_id=body.session_id,
-            message_key=body.message_key,
-            text=body.text,
-            web_search=body.web_search,
-            language=get_response_language(),
+        job = jobs.start_job(
+            scope_key,
+            "tutor_verify",
+            _runner,
+            on_cancel=_job_on_cancel(store, path_id),
         )
-    except KeyError as exc:
-        raise HTTPException(status_code=404, detail=str(exc)) from exc
-    except ValueError as exc:
-        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except AsyncJobConflictError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    except (KeyError, ValueError) as exc:
+        _raise_job_start_error(exc)
     except Exception as exc:
         raise HTTPException(status_code=502, detail=f"核查失败: {exc}") from exc
+    return {"job": job}
 
 
 @router.get("/topics/{path_id}/tutor/verify")
@@ -1878,28 +1988,50 @@ async def get_tutor_diagnosis_route(path_id: str):
     return {"diagnosis": diag, "active_job": active_job}
 
 
-@router.post("/topics/{path_id}/tutor/diagnose/step")
+@router.post("/topics/{path_id}/tutor/diagnose/step", status_code=202)
 async def step_tutor_diagnosis_route(path_id: str, body: TutorDiagnoseStepRequest):
     _validate_book_id(path_id)
     from deeptutor.learning.tutor_diagnose import diagnose_step
 
     store = LearningStore()
+    progress = await asyncio.to_thread(store.load, path_id)
+    if progress is None:
+        raise HTTPException(status_code=404, detail="Mastery topic not found")
+    scope_key = f"tutor:diagnose_step:{path_id}"
+    language = get_response_language()
+    jobs = get_async_job_service()
+
+    async def _runner(job_id: str) -> dict[str, Any]:
+        try:
+            diag = await diagnose_step(
+                store,
+                path_id,
+                answers=body.answers,
+                finish=body.finish,
+                restart=body.restart,
+                language=language,
+                job_id=job_id,
+                on_stage=lambda stage: _job_stage(job_id, stage),
+            )
+            return {"diagnosis": diag}
+        except JobCancelledError:
+            raise asyncio.CancelledError() from None
+
     try:
-        diag = await diagnose_step(
-            store,
-            path_id,
-            answers=body.answers,
-            finish=body.finish,
-            restart=body.restart,
-            language=get_response_language(),
+        job = jobs.start_job(
+            scope_key,
+            "tutor_diagnose_step",
+            _runner,
+            on_cancel=_job_on_cancel(store, path_id),
+            conflict_if_running=True,
         )
-        return {"diagnosis": diag}
-    except KeyError as exc:
-        raise HTTPException(status_code=404, detail=str(exc)) from exc
-    except ValueError as exc:
-        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except AsyncJobConflictError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    except (KeyError, ValueError) as exc:
+        _raise_job_start_error(exc)
     except Exception as exc:
         raise HTTPException(status_code=502, detail=f"摸底失败: {exc}") from exc
+    return {"job": job}
 
 
 @router.post("/topics/{path_id}/tutor/diagnose/build", status_code=202)
@@ -1980,29 +2112,56 @@ async def list_tutor_notes_route(path_id: str):
     }
 
 
-@router.post("/topics/{path_id}/tutor/notes/{kp_id}")
+@router.post("/topics/{path_id}/tutor/notes/{kp_id}", status_code=202)
 async def generate_tutor_note_route(
     path_id: str, kp_id: str, body: TutorNoteGenerateRequest | None = None
 ):
     _validate_book_id(path_id)
+    from deeptutor.learning.policy import is_mastered
     from deeptutor.learning.tutor_notes import generate_node_note
 
     store = LearningStore()
+    progress = await asyncio.to_thread(store.load, path_id)
+    if progress is None:
+        raise HTTPException(status_code=404, detail="Mastery topic not found")
+    kp, _, _ = learning_policy.find_knowledge_point(progress, kp_id)
+    if kp is None:
+        raise HTTPException(status_code=404, detail=f"Knowledge point {kp_id!r} not found")
+    if not is_mastered(progress, kp):
+        raise HTTPException(status_code=400, detail="该节点尚未通过闸门掌握，只为已掌握节点生成学习笔记。")
+
+    scope_key = f"tutor:note:{path_id}:{kp_id}"
+    language = get_response_language()
+    jobs = get_async_job_service()
+
+    async def _runner(job_id: str) -> dict[str, Any]:
+        try:
+            return await generate_node_note(
+                store,
+                path_id,
+                kp_id,
+                force=bool(body.force if body else False),
+                language=language,
+                job_id=job_id,
+                on_stage=lambda stage: _job_stage(job_id, stage),
+            )
+        except JobCancelledError:
+            raise asyncio.CancelledError() from None
+
     try:
-        saved = await generate_node_note(
-            store,
-            path_id,
-            kp_id,
-            force=bool(body.force if body else False),
-            language=get_response_language(),
+        job = jobs.start_job(
+            scope_key,
+            "tutor_note",
+            _runner,
+            on_cancel=_job_on_cancel(store, path_id),
         )
-        return saved
-    except KeyError as exc:
-        raise HTTPException(status_code=404, detail=str(exc)) from exc
-    except ValueError as exc:
-        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except AsyncJobConflictError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    except (KeyError, ValueError) as exc:
+        _raise_job_start_error(exc)
     except Exception as exc:
         raise HTTPException(status_code=502, detail=f"笔记生成失败: {exc}") from exc
+    return {"job": job}
 
 
 @router.get("/topics/{path_id}/tutor/notes/export")
@@ -2048,79 +2207,172 @@ async def get_tutor_review_queue_route():
     return await asyncio.to_thread(build_interleaved_review_queue, store)
 
 
-@router.post("/tutor/reviews/item/start")
+@router.post("/tutor/reviews/item/start", status_code=202)
 async def start_single_tutor_review_route(body: SingleReviewStartRequest):
     _validate_book_id(body.path_id)
     from deeptutor.learning.tutor_cross_review import start_single_transfer_review
 
     store = LearningStore()
+    progress = await asyncio.to_thread(store.load, body.path_id)
+    if progress is None:
+        raise HTTPException(status_code=404, detail="Mastery topic not found")
+    scope_key = f"tutor:review_start:{body.path_id}:{body.kp_id}"
+    language = get_response_language()
+    jobs = get_async_job_service()
+
+    async def _runner(job_id: str) -> dict[str, Any]:
+        try:
+            return await start_single_transfer_review(
+                store,
+                body.path_id,
+                body.kp_id,
+                language=language,
+                job_id=job_id,
+                on_stage=lambda stage: _job_stage(job_id, stage),
+            )
+        except JobCancelledError:
+            raise asyncio.CancelledError() from None
+
     try:
-        return await start_single_transfer_review(
-            store, body.path_id, body.kp_id, language=get_response_language()
+        job = jobs.start_job(
+            scope_key,
+            "tutor_review_start",
+            _runner,
+            on_cancel=_job_on_cancel(store, body.path_id),
         )
-    except KeyError as exc:
-        raise HTTPException(status_code=404, detail=str(exc)) from exc
-    except ValueError as exc:
-        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except AsyncJobConflictError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    except (KeyError, ValueError) as exc:
+        _raise_job_start_error(exc)
     except Exception as exc:
         raise HTTPException(status_code=502, detail=f"复习出题失败: {exc}") from exc
+    return {"job": job}
 
 
-@router.post("/tutor/reviews/item/submit")
+@router.post("/tutor/reviews/item/submit", status_code=202)
 async def submit_single_tutor_review_route(body: SingleReviewSubmitRequest):
     _validate_book_id(body.path_id)
     from deeptutor.learning.tutor_cross_review import submit_single_transfer_review
 
     store = LearningStore()
+    progress = await asyncio.to_thread(store.load, body.path_id)
+    if progress is None:
+        raise HTTPException(status_code=404, detail="Mastery topic not found")
+    scope_key = f"tutor:review_submit:{body.path_id}:{body.kp_id}"
+    language = get_response_language()
+    jobs = get_async_job_service()
+
+    async def _runner(job_id: str) -> dict[str, Any]:
+        try:
+            return await submit_single_transfer_review(
+                store,
+                body.path_id,
+                body.kp_id,
+                question=body.question,
+                answer=body.answer,
+                language=language,
+                job_id=job_id,
+                on_stage=lambda stage: _job_stage(job_id, stage),
+            )
+        except JobCancelledError:
+            raise asyncio.CancelledError() from None
+
     try:
-        return await submit_single_transfer_review(
-            store,
-            body.path_id,
-            body.kp_id,
-            question=body.question,
-            answer=body.answer,
-            language=get_response_language(),
+        job = jobs.start_job(
+            scope_key,
+            "tutor_review_submit",
+            _runner,
+            on_cancel=_job_on_cancel(store, body.path_id),
+            conflict_if_running=True,
         )
-    except KeyError as exc:
-        raise HTTPException(status_code=404, detail=str(exc)) from exc
-    except ValueError as exc:
-        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except AsyncJobConflictError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    except (KeyError, ValueError) as exc:
+        _raise_job_start_error(exc)
     except Exception as exc:
         raise HTTPException(status_code=502, detail=f"复习判分失败: {exc}") from exc
+    return {"job": job}
 
 
-@router.post("/tutor/reviews/cross")
+@router.post("/tutor/reviews/cross", status_code=202)
 async def start_cross_review_route(body: CrossReviewStartRequest | None = None):
     from deeptutor.learning.tutor_cross_review import start_cross_review
 
     store = LearningStore()
+    user_id = get_current_user().id
+    scope_key = f"tutor:review_cross_create:{user_id}"
+    language = get_response_language()
+    jobs = get_async_job_service()
+    allow_unreviewed = bool(body.allow_unreviewed if body else True)
+
+    async def _runner(job_id: str) -> dict[str, Any]:
+        try:
+            return await start_cross_review(
+                store,
+                allow_unreviewed=allow_unreviewed,
+                language=language,
+                job_id=job_id,
+                on_stage=lambda stage: _job_stage(job_id, stage),
+            )
+        except JobCancelledError:
+            raise asyncio.CancelledError() from None
+
     try:
-        return await start_cross_review(
-            store,
-            allow_unreviewed=bool(body.allow_unreviewed if body else True),
-            language=get_response_language(),
+        job = jobs.start_job(
+            scope_key,
+            "tutor_review_cross_create",
+            _runner,
+            on_cancel=lambda jid: store.mark_job_cancelled(jid, "cross"),
         )
+    except AsyncJobConflictError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     except Exception as exc:
         raise HTTPException(status_code=502, detail=f"综合题出题失败: {exc}") from exc
+    return {"job": job}
 
 
-@router.post("/tutor/reviews/cross/{cross_id}/submit")
+@router.post("/tutor/reviews/cross/{cross_id}/submit", status_code=202)
 async def submit_cross_review_route(cross_id: str, body: CrossReviewSubmitRequest):
     from deeptutor.learning.tutor_cross_review import submit_cross_review
 
     store = LearningStore()
+    row = await asyncio.to_thread(store.get_cross_review, cross_id)
+    if row is None:
+        raise HTTPException(status_code=404, detail=f"Cross review {cross_id!r} not found")
+    scope_key = f"tutor:review_cross_submit:{cross_id}"
+    language = get_response_language()
+    jobs = get_async_job_service()
+
+    async def _runner(job_id: str) -> dict[str, Any]:
+        try:
+            return await submit_cross_review(
+                store,
+                cross_id,
+                answer=body.answer,
+                language=language,
+                job_id=job_id,
+                on_stage=lambda stage: _job_stage(job_id, stage),
+            )
+        except JobCancelledError:
+            raise asyncio.CancelledError() from None
+
     try:
-        return await submit_cross_review(
-            store, cross_id, answer=body.answer, language=get_response_language()
+        job = jobs.start_job(
+            scope_key,
+            "tutor_review_cross_submit",
+            _runner,
+            on_cancel=lambda jid: store.mark_job_cancelled(jid, "cross"),
+            conflict_if_running=True,
         )
-    except KeyError as exc:
-        raise HTTPException(status_code=404, detail=str(exc)) from exc
-    except ValueError as exc:
-        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except AsyncJobConflictError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    except (KeyError, ValueError) as exc:
+        _raise_job_start_error(exc)
     except Exception as exc:
         raise HTTPException(status_code=502, detail=f"综合题判分失败: {exc}") from exc
+    return {"job": job}
 
 
 @router.get("/tutor/reviews/cross/history")

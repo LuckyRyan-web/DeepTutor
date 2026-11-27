@@ -1,5 +1,5 @@
 {
-  "fingerprint": "c055eb5c3c4a11202e83071684816566cf7382cc7ef30b49e7084df8867d2ec4",
+  "fingerprint": "32364014c7781826c8f8db50374968d3fc7db05409aa5b2195e136f3fde8f20a",
   "routers": {
     "deeptutor.api.routers.auth:router": [
       {
@@ -2510,6 +2510,14 @@
       {
         "path": "/books/deep-dive",
         "name": "deep_dive",
+        "kind": "http",
+        "methods": [
+          "POST"
+        ]
+      },
+      {
+        "path": "/books/{book_id}/pages/{page_id}/cancel-op",
+        "name": "cancel_page_op",
         "kind": "http",
         "methods": [
           "POST"

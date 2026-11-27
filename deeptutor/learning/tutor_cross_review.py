@@ -207,6 +207,8 @@ async def start_single_transfer_review(
     kp_id: str,
     *,
     language: str = "zh",
+    job_id: str | None = None,
+    on_stage: Any | None = None,
 ) -> dict[str, Any]:
     """Generate 1 concrete transfer review question for a mastered KP."""
     progress = await asyncio.to_thread(store.load, path_id)
@@ -218,6 +220,10 @@ async def start_single_transfer_review(
     node_state = progress.tutor_nodes.get(kp_id) or TutorNodeState()
     sum_text = format_summary_text(node_state.summary)
     llm_cfg, _ = resolve_tutor_llm(progress.tutor_config.grader_llm, prefer_task=True)
+    if on_stage is not None:
+        maybe = on_stage("llm_review_start")
+        if asyncio.iscoroutine(maybe):
+            await maybe
     raw = await complete_tutor_json(
         llm_cfg,
         system=tutor_prompt("review_exam", language),
@@ -248,6 +254,8 @@ async def submit_single_transfer_review(
     question: str,
     answer: str,
     language: str = "zh",
+    job_id: str | None = None,
+    on_stage: Any | None = None,
 ) -> dict[str, Any]:
     """Grade a single transfer review answer and update SRS + archive."""
     progress = await asyncio.to_thread(store.load, path_id)
@@ -269,6 +277,10 @@ async def submit_single_transfer_review(
     ][:4]
 
     llm_cfg, _ = resolve_tutor_llm(progress.tutor_config.grader_llm, prefer_task=True)
+    if on_stage is not None:
+        maybe = on_stage("llm_review_grade")
+        if asyncio.iscoroutine(maybe):
+            await maybe
     raw = await complete_tutor_json(
         llm_cfg,
         system=tutor_prompt("review_grade", language),
@@ -289,6 +301,10 @@ async def submit_single_transfer_review(
     scheduler = await asyncio.to_thread(scheduler_for_path, store, path_id)
 
     def _record(tx: Any) -> float | None:
+        from deeptutor.learning.storage import JobCancelledError
+
+        if job_id and tx.is_job_cancelled(job_id):
+            raise JobCancelledError(f"Job {job_id} was cancelled before review commit")
         ev = LearningEvidence(
             evidence_id=f"rev_{int(time.time() * 1000)}",
             knowledge_point_id=kp.id,
@@ -320,6 +336,7 @@ async def submit_single_transfer_review(
             evidence=evidence or answer[:300],
             path_id=path_id,
             kp_id=kp.id,
+            job_id=job_id,
         )
 
     return {
@@ -340,6 +357,8 @@ async def start_cross_review(
     *,
     allow_unreviewed: bool = True,
     language: str = "zh",
+    job_id: str | None = None,
+    on_stage: Any | None = None,
 ) -> dict[str, Any]:
     """Create or resume an open cross-node synthesis question."""
     existing = await asyncio.to_thread(store.get_open_cross_review)
@@ -364,6 +383,10 @@ async def start_cross_review(
     llm_cfg, _ = resolve_tutor_llm(
         prog_a.tutor_config.grader_llm if prog_a else None, prefer_task=True
     )
+    if on_stage is not None:
+        maybe = on_stage("llm_cross_create")
+        if asyncio.iscoroutine(maybe):
+            await maybe
     raw = await complete_tutor_json(
         llm_cfg,
         system=tutor_prompt("cross_exam", language),
@@ -387,6 +410,7 @@ async def start_cross_review(
         ],
         question=q,
         bridge_hint=bridge,
+        job_id=job_id,
     )
     return (await asyncio.to_thread(_public_cross_row, store, created)) or created
 
@@ -397,6 +421,8 @@ async def submit_cross_review(
     *,
     answer: str,
     language: str = "zh",
+    job_id: str | None = None,
+    on_stage: Any | None = None,
 ) -> dict[str, Any]:
     """Grade a cross-node synthesis answer with dual split scores and hard bridge cap."""
     row = await asyncio.to_thread(store.get_cross_review, cross_id)
@@ -422,6 +448,10 @@ async def submit_cross_review(
     sum_b = format_summary_text((prog_b.tutor_nodes.get(kp_b.id) or TutorNodeState()).summary)
 
     llm_cfg, _ = resolve_tutor_llm(prog_a.tutor_config.grader_llm, prefer_task=True)
+    if on_stage is not None:
+        maybe = on_stage("llm_cross_grade")
+        if asyncio.iscoroutine(maybe):
+            await maybe
     raw = await complete_tutor_json(
         llm_cfg,
         system=tutor_prompt("cross_grade", language),
@@ -446,8 +476,15 @@ async def submit_cross_review(
         scheduler = await asyncio.to_thread(scheduler_for_path, store, path_id)
 
         def _mut(tx: Any) -> float | None:
+            from deeptutor.learning.storage import JobCancelledError
+
+            evidence_id = f"xrev_{cross_id}_{kp.id}"
+            if job_id and tx.is_job_cancelled(job_id):
+                raise JobCancelledError(f"Job {job_id} was cancelled before cross review commit")
+            if any(ev.evidence_id == evidence_id for ev in tx.progress.learning_evidence):
+                return tx.progress.repetition_states.get(kp.id).next_review_at if tx.progress.repetition_states.get(kp.id) else None
             ev = LearningEvidence(
-                evidence_id=f"xrev_{cross_id}_{kp.id}",
+                evidence_id=evidence_id,
                 question_id=cross_id,
                 knowledge_point_id=kp.id,
                 source="mastery_path",
@@ -477,6 +514,7 @@ async def submit_cross_review(
                 evidence=answer[:300],
                 path_id=path_id,
                 kp_id=kp.id,
+                job_id=job_id,
             )
         return due_at
 
@@ -490,6 +528,7 @@ async def submit_cross_review(
             evidence=answer[:300],
             path_id=ref_a["path_id"],
             kp_id=kp_a.id,
+            job_id=job_id,
         )
 
     result_payload = {
@@ -503,7 +542,11 @@ async def submit_cross_review(
         "node_b": {"path_id": ref_b["path_id"], "kp_id": kp_b.id, "kp_name": kp_b.name, "score": score_b, "next_review_at": due_b},
     }
     finished = await asyncio.to_thread(
-        store.finish_cross_review, cross_id, answer=answer, result=result_payload
+        store.finish_cross_review,
+        cross_id,
+        answer=answer,
+        result=result_payload,
+        job_id=job_id,
     )
     return (await asyncio.to_thread(_public_cross_row, store, finished)) or finished
 

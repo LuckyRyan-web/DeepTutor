@@ -13,6 +13,7 @@ import {
 
 import { AsyncJobView } from "@/components/shared/AsyncJobView";
 import { useAsyncJob } from "@/hooks/useAsyncJob";
+import { fetchActiveJob } from "@/lib/async-jobs-api";
 import type { MasteryTopic } from "@/lib/learning-api";
 import { masteryTopicRoute } from "@/lib/learning-routes";
 import {
@@ -39,12 +40,13 @@ export function TutorDiagnosePanel({
   const [stepping, setStepping] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const buildScopeKey = `tutor:diagnose_build:${pathId}`;
+  const stepScopeKey = `tutor:diagnose_step:${pathId}`;
   const {
     job: buildJob,
     isRunning: building,
-    isCancelling,
-    elapsedSec,
-    attachJob,
+    isCancelling: buildCancelling,
+    elapsedSec: buildElapsedSec,
+    attachJob: attachBuildJob,
     cancel: cancelBuildJob,
     clearError: clearJobError,
   } = useAsyncJob(buildScopeKey, {
@@ -59,6 +61,31 @@ export function TutorDiagnosePanel({
     },
     onCancelled: () => {
       setError(t("Roadmap generation was cancelled."));
+    },
+  });
+  const {
+    job: stepJob,
+    isRunning: stepRunning,
+    isCancelling: stepCancelling,
+    elapsedSec: stepElapsedSec,
+    attachJob: attachStepJob,
+    cancel: cancelStepJob,
+  } = useAsyncJob(stepScopeKey, {
+    onSucceeded: (job) => {
+      const payload = job.result as { diagnosis?: TutorDiagnosis } | null;
+      if (payload?.diagnosis) {
+        setDiag(payload.diagnosis);
+        syncInputsForPending(payload.diagnosis.pending_ask ?? []);
+      }
+      setStepping(false);
+    },
+    onFailed: (job) => {
+      setError(job.error || t("Failed to submit diagnostic round."));
+      setStepping(false);
+    },
+    onCancelled: () => {
+      setError(t("Diagnostic step was cancelled."));
+      setStepping(false);
     },
   });
 
@@ -86,14 +113,19 @@ export function TutorDiagnosePanel({
           setDiag(res.diagnosis);
           syncInputsForPending(res.diagnosis.pending_ask ?? []);
         } else {
-          const started = await stepTutorDiagnosis(pathId, {});
+          const activeStep = await fetchActiveJob(stepScopeKey);
           if (!active) return;
-          setDiag(started.diagnosis);
-          syncInputsForPending(started.diagnosis.pending_ask ?? []);
+          if (activeStep) {
+            attachStepJob(activeStep);
+          } else if (!res.active_job) {
+            const started = await stepTutorDiagnosis(pathId, {});
+            if (!active) return;
+            attachStepJob(started.job);
+          }
         }
         const activeFromDiagnose = res.active_job ?? null;
         if (activeFromDiagnose) {
-          attachJob(activeFromDiagnose);
+          attachBuildJob(activeFromDiagnose);
         }
       } catch (err) {
         if (!active) return;
@@ -107,7 +139,7 @@ export function TutorDiagnosePanel({
     return () => {
       active = false;
     };
-  }, [attachJob, pathId, syncInputsForPending, t]);
+  }, [attachBuildJob, attachStepJob, pathId, stepScopeKey, syncInputsForPending, t]);
 
   const ask = diag?.pending_ask ?? [];
   const activeQuestion = ask[tab];
@@ -134,8 +166,7 @@ export function TutorDiagnosePanel({
         answers: effectiveAnswers,
         finish: finishEarly,
       });
-      setDiag(res.diagnosis);
-      syncInputsForPending(res.diagnosis.pending_ask ?? []);
+      attachStepJob(res.job);
     } catch (err) {
       setError(
         err instanceof Error ? err.message : t("Failed to submit diagnostic round."),
@@ -150,8 +181,7 @@ export function TutorDiagnosePanel({
     setError(null);
     try {
       const res = await stepTutorDiagnosis(pathId, { restart: true });
-      setDiag(res.diagnosis);
-      syncInputsForPending(res.diagnosis.pending_ask ?? []);
+      attachStepJob(res.job);
     } catch (err) {
       setError(
         err instanceof Error ? err.message : t("Failed to restart diagnosis."),
@@ -166,7 +196,7 @@ export function TutorDiagnosePanel({
     clearJobError();
     try {
       const res = await buildTutorRoadmap(pathId, diag?.diag_id);
-      attachJob(res.job);
+      attachBuildJob(res.job);
     } catch (err) {
       setError(
         err instanceof Error ? err.message : t("Failed to build DAG roadmap."),
@@ -185,9 +215,22 @@ export function TutorDiagnosePanel({
         title={t("Building Personalized DAG Roadmap")}
         stage={stageLabel}
         startedAt={buildJob?.created_at}
-        elapsedSec={elapsedSec}
+        elapsedSec={buildElapsedSec}
         onCancel={() => void cancelBuildJob()}
-        cancelling={isCancelling}
+        cancelling={buildCancelling}
+      />
+    );
+  }
+
+  if (stepRunning) {
+    return (
+      <AsyncJobView
+        title={t("Running adaptive diagnostic step…")}
+        stage={stepJob?.stage}
+        startedAt={stepJob?.created_at}
+        elapsedSec={stepElapsedSec}
+        onCancel={() => void cancelStepJob()}
+        cancelling={stepCancelling}
       />
     );
   }

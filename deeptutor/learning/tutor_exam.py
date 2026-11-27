@@ -107,6 +107,8 @@ async def generate_exam(
     kp_id: str | None = None,
     session_id: str = "",
     language: str = "zh",
+    job_id: str | None = None,
+    on_stage: Any | None = None,
 ) -> dict[str, Any]:
     """Generate (or resume an existing open) 3-question independent exam."""
     progress = await asyncio.to_thread(store.load, path_id)
@@ -127,6 +129,10 @@ async def generate_exam(
                 material_snippets.append(f"[{src.label}]\n{src.excerpt.strip()[:2500]}")
 
     llm_cfg, judge_label = resolve_tutor_llm(progress.tutor_config.grader_llm, prefer_task=True)
+    if on_stage is not None:
+        maybe = on_stage("llm_exam")
+        if asyncio.iscoroutine(maybe):
+            await maybe
     prompt_key = "exam_skill" if kp.skill_kind == "skill" else "exam_concept"
     user_payload = (
         f"节点：{kp.name}\n"
@@ -162,6 +168,10 @@ async def generate_exam(
             last_err = exc
     if len(questions) != 3:
         raise last_err or ValueError("独立考官未能生成恰好 3 道有效考题。")
+    if on_stage is not None:
+        maybe = on_stage("save_exam")
+        if asyncio.iscoroutine(maybe):
+            await maybe
     exam = await asyncio.to_thread(
         store.create_tutor_exam,
         path_id,
@@ -169,6 +179,7 @@ async def generate_exam(
         questions,
         session_id=session_id,
         judge_label=judge_label,
+        job_id=job_id,
     )
     return {
         **exam,
@@ -228,6 +239,8 @@ async def grade_exam(
     attachments: list[dict[str, Any]] | None = None,
     session_id: str = "",
     language: str = "zh",
+    job_id: str | None = None,
+    on_stage: Any | None = None,
 ) -> dict[str, Any]:
     """Grade a 3-question exam with the independent grader and apply the pure gate."""
     exam = await asyncio.to_thread(store.get_tutor_exam, exam_id)
@@ -265,6 +278,10 @@ async def grade_exam(
     if kp.skill_kind == "skill":
         grade_sys = f"{grade_sys}\n\n{tutor_prompt('grade_skill_note', language)}"
 
+    if on_stage is not None:
+        maybe = on_stage("llm_grade")
+        if asyncio.iscoroutine(maybe):
+            await maybe
     user_content = _build_grade_user_content(
         kp=kp,
         questions=exam["questions"],
@@ -297,7 +314,36 @@ async def grade_exam(
 
     scheduler = await asyncio.to_thread(scheduler_for_path, store, path_id)
 
+    evidence_id = f"ev_{exam_id}"
+
     def _commit(tx: Any) -> dict[str, Any]:
+        if job_id and tx.is_job_cancelled(job_id):
+            from deeptutor.learning.storage import JobCancelledError
+
+            raise JobCancelledError(f"Job {job_id} was cancelled before committing exam grade")
+        already = any(ev.evidence_id == evidence_id for ev in tx.progress.learning_evidence)
+        if already:
+            node_state = tx.progress.tutor_nodes.get(kp.id) or TutorNodeState()
+            tx.update_tutor_exam_grade(
+                exam_id,
+                answers=cleaned_answers,
+                attachments=attachments or [],
+                dims=gate_result["dims"],
+                score=gate_result["score"],
+                passed=gate_result["passed"],
+                gaps=[] if gate_result["passed"] else gaps,
+                strengths=strengths,
+                evidence=evidence,
+                weakest=gate_result["weakest"],
+                reason=gate_result["reason"],
+                judge_label=judge_label,
+                job_id=job_id,
+            )
+            return {
+                "attempts": node_state.attempts,
+                "next": next_objective(tx.progress).to_dict(),
+                "skipped_duplicate": True,
+            }
         node_state = tx.progress.tutor_nodes.setdefault(kp.id, TutorNodeState())
         node_state.attempts += 1
         node_state.latest_score = gate_result["score"]
@@ -312,7 +358,7 @@ async def grade_exam(
             if tx.progress.focused_kp_id == kp.id:
                 tx.progress.focused_kp_id = ""
             ev = LearningEvidence(
-                evidence_id=f"ev_{exam_id}",
+                evidence_id=evidence_id,
                 question_id=exam_id,
                 knowledge_point_id=kp.id,
                 source="mastery_path",
@@ -349,51 +395,63 @@ async def grade_exam(
             },
             session_id=session_id or exam["session_id"],
         )
+        tx.update_tutor_exam_grade(
+            exam_id,
+            answers=cleaned_answers,
+            attachments=attachments or [],
+            dims=gate_result["dims"],
+            score=gate_result["score"],
+            passed=gate_result["passed"],
+            gaps=[] if gate_result["passed"] else gaps,
+            strengths=strengths,
+            evidence=evidence,
+            weakest=gate_result["weakest"],
+            reason=gate_result["reason"],
+            judge_label=judge_label,
+            job_id=job_id,
+        )
         return {
             "attempts": node_state.attempts,
             "next": next_objective(tx.progress).to_dict(),
         }
 
     updated_progress, commit_meta = await asyncio.to_thread(store.mutate, path_id, _commit)
+    graded_exam = await asyncio.to_thread(store.get_tutor_exam, exam_id)
 
-    graded_exam = await asyncio.to_thread(
-        store.update_tutor_exam_grade,
-        exam_id,
-        answers=cleaned_answers,
-        attachments=attachments or [],
-        dims=gate_result["dims"],
-        score=gate_result["score"],
-        passed=gate_result["passed"],
-        gaps=[] if gate_result["passed"] else gaps,
-        strengths=strengths,
-        evidence=evidence,
-        weakest=gate_result["weakest"],
-        reason=gate_result["reason"],
-        judge_label=judge_label,
-    )
-
-    if not gate_result["passed"]:
-        for gap in gaps[:3]:
-            await asyncio.to_thread(
-                store.add_archive_entry,
-                entry_type="mistake",
-                note=gap,
-                evidence=evidence,
-                path_id=path_id,
-                kp_id=kp.id,
+    if not commit_meta.get("skipped_duplicate"):
+        if not gate_result["passed"]:
+            for gap in gaps[:3]:
+                await asyncio.to_thread(
+                    store.add_archive_entry,
+                    entry_type="mistake",
+                    note=gap,
+                    evidence=evidence,
+                    path_id=path_id,
+                    kp_id=kp.id,
+                    job_id=job_id,
+                )
+        else:
+            await asyncio.to_thread(recheck_kp_mistakes, store, path_id, kp.id, passed=True)
+            # Generate summary & personalized study note concurrently; failures never block unlock.
+            await asyncio.gather(
+                generate_node_summary(
+                    store,
+                    path_id,
+                    kp.id,
+                    transcript_text=transcript_tail,
+                    language=language,
+                    job_id=job_id,
+                ),
+                generate_node_note(
+                    store,
+                    path_id,
+                    kp.id,
+                    transcript_text=transcript_tail,
+                    language=language,
+                    job_id=job_id,
+                ),
+                return_exceptions=True,
             )
-    else:
-        await asyncio.to_thread(recheck_kp_mistakes, store, path_id, kp.id, passed=True)
-        # Generate summary & personalized study note concurrently; failures never block unlock.
-        await asyncio.gather(
-            generate_node_summary(
-                store, path_id, kp.id, transcript_text=transcript_tail, language=language
-            ),
-            generate_node_note(
-                store, path_id, kp.id, transcript_text=transcript_tail, language=language
-            ),
-            return_exceptions=True,
-        )
         refreshed = await asyncio.to_thread(store.load, path_id)
         if refreshed is not None:
             updated_progress = refreshed

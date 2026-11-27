@@ -34,6 +34,12 @@ vi.mock("@/lib/notebook-api", () => ({
   listNotebooks: vi.fn().mockResolvedValue([]),
   createNotebook: vi.fn(),
 }));
+vi.mock("@/lib/async-jobs-api", () => ({
+  listAsyncJobs: vi.fn().mockResolvedValue([]),
+  fetchActiveJob: vi.fn().mockResolvedValue(null),
+  fetchJob: vi.fn(),
+  cancelAsyncJob: vi.fn(),
+}));
 vi.mock("@/hooks/useLLMOptions", () => ({
   useLLMOptions: () => ({
     options: [

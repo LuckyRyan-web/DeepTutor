@@ -31,6 +31,20 @@ class AsyncJobError(RuntimeError):
     """Raised when a job cannot be started or resolved."""
 
 
+class AsyncJobConflictError(AsyncJobError):
+    """Raised when a payload-bearing request hits an already-running scope job."""
+
+
+def _escape_like_prefix(prefix: str) -> str:
+    """Escape ``%``, ``_``, and ``\\`` for SQL ``LIKE ... ESCAPE '\\'``."""
+    return (
+        str(prefix or "")
+        .replace("\\", "\\\\")
+        .replace("%", "\\%")
+        .replace("_", "\\_")
+    )
+
+
 @contextlib.contextmanager
 def _connect(db_path: Path):
     db_path.parent.mkdir(parents=True, exist_ok=True)
@@ -191,6 +205,8 @@ class AsyncJobService:
         stage: str = "",
         owner_user_id: str = "",
         on_cancel: OnCancel | None = None,
+        conflict_if_running: bool = False,
+        progress_meta: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         scope_key = str(scope_key or "").strip()
         kind = str(kind or "").strip()
@@ -198,6 +214,8 @@ class AsyncJobService:
             raise AsyncJobError("scope_key and kind are required")
         if not owner_user_id:
             owner_user_id = get_current_user().id
+
+        meta_json = json.dumps(progress_meta or {}, ensure_ascii=False)
 
         with _connect(self.db_path) as conn:
             _ensure_schema(conn)
@@ -210,6 +228,11 @@ class AsyncJobService:
                 if row is not None:
                     job_id = str(row["job_id"])
                     if self._task_alive(job_id):
+                        if conflict_if_running:
+                            conn.execute("ROLLBACK")
+                            raise AsyncJobConflictError(
+                                f"Active job already exists for scope {scope_key!r}"
+                            )
                         conn.commit()
                         job = self._fetch_job(conn, job_id)
                         if job is not None:
@@ -235,11 +258,13 @@ class AsyncJobService:
                         job_id, scope_key, kind, status, stage,
                         progress_meta_json, result_json, error,
                         owner_user_id, created_at, updated_at, finished_at
-                    ) VALUES (?, ?, ?, 'running', ?, '{}', NULL, '', ?, ?, ?, NULL)
+                    ) VALUES (?, ?, ?, 'running', ?, ?, NULL, '', ?, ?, ?, NULL)
                     """,
-                    (job_id, scope_key, kind, stage, owner_user_id, now, now),
+                    (job_id, scope_key, kind, stage, meta_json, owner_user_id, now, now),
                 )
                 conn.commit()
+            except AsyncJobConflictError:
+                raise
             except sqlite3.IntegrityError as exc:
                 conn.execute("ROLLBACK")
                 row = conn.execute(
@@ -247,6 +272,10 @@ class AsyncJobService:
                     (scope_key,),
                 ).fetchone()
                 if row is not None and self._task_alive(str(row["job_id"])):
+                    if conflict_if_running:
+                        raise AsyncJobConflictError(
+                            f"Active job already exists for scope {scope_key!r}"
+                        ) from exc
                     job = _row_to_job(self._reconcile_row(row))
                     if job is not None:
                         return job
@@ -295,17 +324,27 @@ class AsyncJobService:
         progress_meta: dict[str, Any] | None = None,
     ) -> dict[str, Any] | None:
         now = time.time()
-        meta_json = json.dumps(progress_meta or {}, ensure_ascii=False)
         with _connect(self.db_path) as conn:
             _ensure_schema(conn)
-            conn.execute(
-                """
-                UPDATE async_jobs
-                SET stage = ?, progress_meta_json = ?, updated_at = ?
-                WHERE job_id = ? AND status = 'running'
-                """,
-                (stage, meta_json, now, job_id),
-            )
+            if progress_meta is None:
+                conn.execute(
+                    """
+                    UPDATE async_jobs
+                    SET stage = ?, updated_at = ?
+                    WHERE job_id = ? AND status = 'running'
+                    """,
+                    (stage, now, job_id),
+                )
+            else:
+                meta_json = json.dumps(progress_meta, ensure_ascii=False)
+                conn.execute(
+                    """
+                    UPDATE async_jobs
+                    SET stage = ?, progress_meta_json = ?, updated_at = ?
+                    WHERE job_id = ? AND status = 'running'
+                    """,
+                    (stage, meta_json, now, job_id),
+                )
             conn.commit()
             return self._fetch_job(conn, job_id)
 
@@ -322,7 +361,7 @@ class AsyncJobService:
                     error = '',
                     finished_at = ?,
                     updated_at = ?
-                WHERE job_id = ?
+                WHERE job_id = ? AND status = 'running'
                 """,
                 (encoded, now, now, job_id),
             )
@@ -415,6 +454,7 @@ class AsyncJobService:
         self,
         *,
         scope_key: str | None = None,
+        scope_prefix: str | None = None,
         status: str | None = None,
         limit: int = 20,
         owner_user_id: str | None = None,
@@ -423,9 +463,15 @@ class AsyncJobService:
         limit = max(1, min(int(limit), 100))
         clauses: list[str] = []
         params: list[Any] = []
+        if scope_key and scope_prefix:
+            raise ValueError("scope_key and scope_prefix are mutually exclusive")
         if scope_key:
             clauses.append("scope_key = ?")
             params.append(scope_key)
+        elif scope_prefix:
+            escaped = _escape_like_prefix(scope_prefix)
+            clauses.append(r"scope_key LIKE ? ESCAPE '\'")
+            params.append(f"{escaped}%")
         if status:
             if status not in _STATUSES:
                 raise ValueError(f"Unknown job status: {status!r}")
@@ -470,6 +516,7 @@ def get_async_job_service(db_path: Path | None = None) -> AsyncJobService:
 
 
 __all__ = [
+    "AsyncJobConflictError",
     "AsyncJobError",
     "AsyncJobService",
     "get_async_job_service",

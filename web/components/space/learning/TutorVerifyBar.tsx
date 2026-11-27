@@ -11,6 +11,8 @@ import {
   ShieldCheck,
 } from "lucide-react";
 
+import { AsyncJobView } from "@/components/shared/AsyncJobView";
+import type { AsyncJob } from "@/lib/async-jobs-api";
 import type { VerifyClaim, VerifyResult } from "@/lib/tutor-api";
 
 const VERDICT_BADGE: Record<
@@ -40,16 +42,36 @@ export function TutorVerifyBar({
   onVerify,
   busy = false,
   error = null,
+  activeJob = null,
+  onCancel,
+  cancelling = false,
 }: {
   result?: VerifyResult | null;
   onVerify: () => void;
   busy?: boolean;
   error?: string | null;
+  activeJob?: AsyncJob | null;
+  onCancel?: () => void;
+  cancelling?: boolean;
 }) {
   const { t } = useTranslation();
   const [expanded, setExpanded] = useState(false);
 
   if (!result) {
+    if (activeJob?.status === "running") {
+      return (
+        <div className="mt-2">
+          <AsyncJobView
+            compact
+            title={t("Fact-checking reply…")}
+            stage={activeJob.stage || undefined}
+            startedAt={activeJob.created_at}
+            onCancel={onCancel}
+            cancelling={cancelling}
+          />
+        </div>
+      );
+    }
     return (
       <div className="mt-2 flex flex-wrap items-center gap-2">
         <button

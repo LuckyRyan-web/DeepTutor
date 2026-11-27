@@ -20,6 +20,7 @@ export function AsyncJobView({
   cancelling = false,
   cancelLabel,
   refreshHint,
+  compact = false,
 }: {
   title: string;
   description?: string;
@@ -30,6 +31,7 @@ export function AsyncJobView({
   cancelling?: boolean;
   cancelLabel?: string;
   refreshHint?: string;
+  compact?: boolean;
 }) {
   const { t } = useTranslation();
   const [liveTick, setLiveTick] = useState(() => Date.now());
@@ -54,9 +56,19 @@ export function AsyncJobView({
     <div
       role="status"
       aria-live="polite"
-      className="my-6 flex min-h-[220px] w-full flex-col items-center justify-center gap-4 rounded-2xl border border-[var(--border)] bg-[var(--card)] p-8 text-center shadow-xs"
+      className={
+        compact
+          ? "flex w-full items-center gap-3 rounded-lg border border-[var(--border)] bg-[var(--card)] px-3 py-2 text-left shadow-xs"
+          : "my-6 flex min-h-[220px] w-full flex-col items-center justify-center gap-4 rounded-2xl border border-[var(--border)] bg-[var(--card)] p-8 text-center shadow-xs"
+      }
     >
-      <Loader2 className="h-8 w-8 animate-spin text-[var(--primary)]" />
+      <Loader2
+        className={
+          compact
+            ? "h-4 w-4 shrink-0 animate-spin text-[var(--primary)]"
+            : "h-8 w-8 animate-spin text-[var(--primary)]"
+        }
+      />
       <div className="space-y-1">
         <h3 className="text-sm font-semibold text-[var(--foreground)]">{title}</h3>
         {description ? (

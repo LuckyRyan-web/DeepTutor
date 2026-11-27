@@ -5,7 +5,7 @@ from __future__ import annotations
 from fastapi import APIRouter, HTTPException, Query
 
 from deeptutor.multi_user.context import get_current_user
-from deeptutor.services.async_jobs import AsyncJobError, get_async_job_service
+from deeptutor.services.async_jobs import AsyncJobConflictError, AsyncJobError, get_async_job_service
 
 router = APIRouter()
 
@@ -28,6 +28,7 @@ def _require_visible(job: dict | None) -> dict:
 @router.get("")
 async def list_jobs(
     scope_key: str | None = Query(default=None),
+    scope_prefix: str | None = Query(default=None),
     status: str | None = Query(default=None),
     limit: int = Query(default=20, ge=1, le=100),
 ) -> dict:
@@ -35,6 +36,7 @@ async def list_jobs(
     try:
         jobs = get_async_job_service().list_jobs(
             scope_key=scope_key,
+            scope_prefix=scope_prefix,
             status=status,
             limit=limit,
             owner_user_id=user_id,

@@ -51,6 +51,7 @@ import {
   unlinkReadingConversation,
   type ReadingLibraryMaterial,
 } from "@/lib/reading-workspace-api";
+import { AsyncJobView } from "@/components/shared/AsyncJobView";
 import { SourceNavigator } from "./SourceNavigator";
 import { ReadingPanelSeparator } from "./ReadingPanelSeparator";
 import { useReadingPanelLayout } from "./useReadingPanelLayout";
@@ -172,6 +173,11 @@ export function ReadingWorkspacePage() {
     buildMasteryPath,
     renameWorkspace,
     reportViewport,
+    masteryOutlineJob,
+    masteryOutlineRunning,
+    masteryOutlineCancelling,
+    masteryOutlineElapsedSec,
+    cancelMasteryOutlineJob,
   } = useReadingWorkspace(workspaceId, sessionIdParam);
 
   // View-only state: what the reader is pointing at and which panels are open.
@@ -430,6 +436,19 @@ export function ReadingWorkspacePage() {
       data-reading-workspace=""
       className="reading-v2 dt-reading-desk flex h-full min-h-0 flex-col overflow-hidden bg-[var(--background)] text-[var(--foreground)] dark:bg-[var(--background)] dark:text-[var(--foreground)]"
     >
+      {masteryOutlineRunning ? (
+        <div className="border-b border-[var(--border)] bg-[var(--card)] px-4 py-2">
+          <AsyncJobView
+            compact
+            title={t("Building Mastery Path…")}
+            stage={masteryOutlineJob?.stage || undefined}
+            startedAt={masteryOutlineJob?.created_at}
+            elapsedSec={masteryOutlineElapsedSec}
+            onCancel={() => void cancelMasteryOutlineJob()}
+            cancelling={masteryOutlineCancelling}
+          />
+        </div>
+      ) : null}
 
       {/* One desk: the bar sits over the document columns only, and a docked
           companion runs the full height beside them as a sheet of its own. */}

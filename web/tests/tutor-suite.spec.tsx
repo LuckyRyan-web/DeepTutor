@@ -252,6 +252,36 @@ describe("TutorVerifyBar", () => {
     );
     expect(screen.getByText("Used often in A/B testing.")).toBeInTheDocument();
   });
+
+  it("shows AsyncJobView with cancel while verify job is running", async () => {
+    const user = userEvent.setup();
+    const onCancel = vi.fn();
+    const activeJob: asyncJobsApi.AsyncJob = {
+      job_id: "job-verify",
+      scope_key: "tutor:verify:path-1:m1",
+      kind: "tutor_verify",
+      status: "running",
+      stage: "llm_verify",
+      progress_meta: {},
+      result: null,
+      error: "",
+      owner_user_id: "u1",
+      created_at: Math.floor(Date.now() / 1000),
+      updated_at: Math.floor(Date.now() / 1000),
+      finished_at: null,
+    };
+    render(
+      <TutorVerifyBar
+        onVerify={vi.fn()}
+        activeJob={activeJob}
+        onCancel={onCancel}
+        cancelling={false}
+      />,
+    );
+    expect(screen.getByText(/Fact-checking reply/i)).toBeInTheDocument();
+    await user.click(screen.getByRole("button", { name: /Cancel task/i }));
+    expect(onCancel).toHaveBeenCalledTimes(1);
+  });
 });
 
 describe("TutorKnowledgeMap", () => {
@@ -336,6 +366,44 @@ describe("TutorKnowledgeMap", () => {
 });
 
 describe("TutorNoteCard", () => {
+  it("shows AsyncJobView with cancel while note job is running", async () => {
+    const user = userEvent.setup();
+    const onCancel = vi.fn();
+    const activeJob: asyncJobsApi.AsyncJob = {
+      job_id: "job-note",
+      scope_key: "tutor:note:path-1:kp-1",
+      kind: "tutor_note",
+      status: "running",
+      stage: "llm_note",
+      progress_meta: {},
+      result: null,
+      error: "",
+      owner_user_id: "u1",
+      created_at: Math.floor(Date.now() / 1000),
+      updated_at: Math.floor(Date.now() / 1000),
+      finished_at: null,
+    };
+    render(
+      <TutorNoteCard
+        entry={{
+          kp_id: "kp-1",
+          kp_name: "Bayes Theorem",
+          module_name: "Foundations",
+          brief: "Posterior update",
+          score: null,
+          updated_at: 0,
+          note: null,
+        }}
+        activeJob={activeJob}
+        onCancel={onCancel}
+        cancelling={false}
+      />,
+    );
+    expect(screen.getByText(/Generating study note/i)).toBeInTheDocument();
+    await user.click(screen.getByRole("button", { name: /Cancel task/i }));
+    expect(onCancel).toHaveBeenCalledTimes(1);
+  });
+
   it("shows misconception callout when non-null and omits it when null", () => {
     const { rerender } = render(
       <TutorNoteCard
@@ -625,11 +693,11 @@ describe("P0/P1 gate and visibility guards", () => {
   });
 
   it("resumes tutor roadmap build loading after refresh via active_job", async () => {
-    vi.spyOn(asyncJobsApi, "fetchActiveJob").mockResolvedValue({
+    const activeJob = {
       job_id: "job-refresh",
       scope_key: "tutor:diagnose_build:path-1",
       kind: "tutor_diagnose_build",
-      status: "running",
+      status: "running" as const,
       stage: "llm_roadmap",
       progress_meta: {},
       result: null,
@@ -638,7 +706,11 @@ describe("P0/P1 gate and visibility guards", () => {
       created_at: Math.floor(Date.now() / 1000) - 30,
       updated_at: Math.floor(Date.now() / 1000),
       finished_at: null,
-    });
+    };
+    vi.spyOn(asyncJobsApi, "fetchActiveJob").mockImplementation(
+      async (scopeKey: string) =>
+        scopeKey === "tutor:diagnose_build:path-1" ? activeJob : null,
+    );
     vi.spyOn(tutorApi, "fetchTutorDiagnosis").mockResolvedValue({
       diagnosis: {
         diag_id: "diag-ready",
@@ -657,20 +729,7 @@ describe("P0/P1 gate and visibility guards", () => {
         created_at: 1000,
         updated_at: 1000,
       },
-      active_job: {
-        job_id: "job-refresh",
-        scope_key: "tutor:diagnose_build:path-1",
-        kind: "tutor_diagnose_build",
-        status: "running",
-        stage: "llm_roadmap",
-        progress_meta: {},
-        result: null,
-        error: "",
-        owner_user_id: "u1",
-        created_at: Math.floor(Date.now() / 1000) - 30,
-        updated_at: Math.floor(Date.now() / 1000),
-        finished_at: null,
-      },
+      active_job: activeJob,
     });
 
     render(<TutorDiagnosePanel pathId="path-1" onRoadmapBuilt={vi.fn()} />);

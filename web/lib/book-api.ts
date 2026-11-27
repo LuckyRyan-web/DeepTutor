@@ -264,24 +264,17 @@ export const bookApi = {
     block_id: string,
     params_override?: Record<string, unknown>,
     expected_revision?: number,
-    onEvent?: (event: BookWsEvent) => void,
   ) =>
-    requestOverSocket<{
-      type: "regenerate_block_result";
-      block: Block | null;
-      book_revision: number;
-    }>(
-      {
-        type: "regenerate_block",
+    request<{ block: Block; book_revision: number }>("/books/regenerate-block", {
+      method: "POST",
+      body: JSON.stringify({
         book_id,
         page_id,
         block_id,
         params_override: params_override ?? null,
         expected_revision,
-      },
-      "regenerate_block_result",
-      onEvent,
-    ),
+      }),
+    }),
 
   insertBlock: (params: {
     book_id: string;
@@ -413,6 +406,22 @@ export const bookApi = {
       method: "POST",
       body: JSON.stringify({ book_id, page_id, topic, expected_revision }),
     }),
+
+  cancelPageOp: (
+    book_id: string,
+    page_id: string,
+    opts?: { block_id?: string; op_type?: string },
+  ) =>
+    request<{ page: Page }>(
+      `/books/${encodeURIComponent(book_id)}/pages/${encodeURIComponent(page_id)}/cancel-op`,
+      {
+        method: "POST",
+        body: JSON.stringify({
+          block_id: opts?.block_id ?? null,
+          op_type: opts?.op_type ?? null,
+        }),
+      },
+    ),
 
   setPageChatSession: (book_id: string, page_id: string, session_id: string) =>
     request<{ book: Book }>("/books/page-chat-session", {

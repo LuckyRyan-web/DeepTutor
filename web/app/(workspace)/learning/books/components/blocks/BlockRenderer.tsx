@@ -14,6 +14,7 @@ import {
 import { useTranslation } from "react-i18next";
 import type { Block, BlockType, QuizAttempt } from "@/lib/book-types";
 import MarkdownRenderer from "@/components/common/MarkdownRenderer";
+import { AsyncJobView } from "@/components/shared/AsyncJobView";
 import Tooltip from "@/shared/ui/Tooltip";
 
 import BlockBodyEditor from "./BlockBodyEditor";
@@ -64,6 +65,7 @@ const CHANGEABLE_TYPES: BlockType[] = [
 export interface BlockRendererProps {
   block: Block;
   onRegenerate?: (block: Block) => void;
+  onCancel?: (block: Block) => void;
   onDelete?: (block: Block) => void;
   onMove?: (block: Block, direction: "up" | "down") => void;
   onChangeType?: (block: Block, newType: BlockType) => void;
@@ -85,6 +87,7 @@ export interface BlockRendererProps {
 export default function BlockRenderer({
   block,
   onRegenerate,
+  onCancel,
   onDelete,
   onMove,
   onChangeType,
@@ -114,12 +117,21 @@ export default function BlockRenderer({
     return () => clearTimeout(timer);
   }, [confirmDelete]);
 
-  if (block.status === "pending" || block.status === "generating") {
+  if (block.status === "pending") {
     return (
       <div className="flex items-center gap-2 rounded-2xl bg-[rgb(var(--dt-ink,55_53_47)/0.028)] px-4 py-3 text-sm text-[var(--muted-foreground)]">
         <Loader2 className="h-4 w-4 animate-spin" />
         <span>{t("Generating {{type}}…", { type: t(block.type) })}</span>
       </div>
+    );
+  }
+  if (block.status === "generating") {
+    return (
+      <AsyncJobView
+        compact
+        title={t("Generating {{type}}…", { type: t(block.type) })}
+        onCancel={onCancel ? () => onCancel(block) : undefined}
+      />
     );
   }
   if (block.status === "error") {

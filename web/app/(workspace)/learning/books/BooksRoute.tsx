@@ -931,6 +931,19 @@ function BookPageInner() {
       })
   }, [view, selectedBookId, selectedPage, hydratePage])
 
+  useEffect(() => {
+    if (view !== 'reader' || !selectedBookId || !selectedPage) return
+    const generating =
+      selectedPage.status === 'generating' ||
+      selectedPage.blocks.some(block => block.status === 'generating')
+    if (!generating) return
+    const pageId = selectedPage.id
+    const id = window.setInterval(() => {
+      void hydratePage(pageId)
+    }, 3000)
+    return () => window.clearInterval(id)
+  }, [view, selectedBookId, selectedPage, hydratePage])
+
   const handleUpdateBody = async (block: Block, body: string) => {
     if (!detail || !selectedPage) return
     const pageId = selectedPage.id
@@ -1062,17 +1075,47 @@ function BookPageInner() {
           expected_revision: currentRevision(),
         })
         applyBookRevision(result.book_revision)
-        // A deep dive adds a page, so the chapter list itself changed.
-        const refreshed = await loadBookDetail(detail.book.id)
-        const newPage = refreshed.pages.find(p => p.id === result.page.id)
-        if (newPage) {
-          setSelectedPageId(newPage.id)
-          mergePage(result.page)
-        }
+        void loadBookDetail(detail.book.id)
+        setSelectedPageId(result.page.id)
+        mergePage(result.page)
       } finally {
         setPendingDeepDiveTopic(null)
       }
     })
+
+  const handleCancelBlockOp = async (block: Block) => {
+    if (!detail || !selectedPage) return
+    try {
+      const { page } = await bookApi.cancelPageOp(detail.book.id, selectedPage.id, {
+        block_id: block.id,
+      })
+      mergePage(page)
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err)
+      notify(t('Cancel failed: {{message}}', { message: msg }), {
+        tone: 'error',
+        durationMs: 8000,
+      })
+    }
+  }
+
+  const handleCancelPageOp = async (pageId: string, opType?: string) => {
+    if (!detail) return
+    try {
+      const { page } = await bookApi.cancelPageOp(
+        detail.book.id,
+        pageId,
+        opType ? { op_type: opType } : undefined
+      )
+      mergePage(page)
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err)
+      notify(t('Cancel failed: {{message}}', { message: msg }), {
+        tone: 'error',
+        durationMs: 8000,
+      })
+    }
+  }
 
   const handleQuizAttempt = async (block: Block, args: QuizAttemptArgs) =>
     guard('Record answer', async () => {
@@ -1469,6 +1512,14 @@ function BookPageInner() {
                     onQuizAttempt={(block, args) => void handleQuizAttempt(block, args)}
                     onRequestSupplement={
                       canEditBook ? block => void handleRequestSupplement(block) : undefined
+                    }
+                    onCancelBlock={
+                      canEditBook ? block => void handleCancelBlockOp(block) : undefined
+                    }
+                    onCancelPageOp={
+                      canEditBook
+                        ? (pageId, opType) => void handleCancelPageOp(pageId, opType)
+                        : undefined
                     }
                     supplementingBlockId={supplementingBlockId}
                     onUpdateBody={canEditBook ? handleUpdateBody : undefined}

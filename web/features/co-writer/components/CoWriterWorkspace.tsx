@@ -78,6 +78,26 @@ import { useDocumentLifecycle } from "@/features/co-writer/hooks/useDocumentLife
 import type { NotebookSavePayload } from "@/components/notebook/SaveToNotebookModal";
 import { CO_WRITER_SAMPLE_TEMPLATE } from "@/app/(workspace)/co-writer/sampleTemplate";
 import ModelSelector from "@/components/chat/home/ModelSelector";
+import { AsyncJobView } from "@/components/shared/AsyncJobView";
+import { useAsyncJob } from "@/hooks/useAsyncJob";
+import { listAsyncJobs, type AsyncJob } from "@/lib/async-jobs-api";
+
+async function sha256Hex(text: string): Promise<string> {
+  if (typeof crypto !== "undefined" && crypto.subtle) {
+    const digest = await crypto.subtle.digest(
+      "SHA-256",
+      new TextEncoder().encode(text),
+    );
+    return Array.from(new Uint8Array(digest))
+      .map((byte) => byte.toString(16).padStart(2, "0"))
+      .join("");
+  }
+  let hash = 0;
+  for (let i = 0; i < text.length; i += 1) {
+    hash = (Math.imul(31, hash) + text.charCodeAt(i)) >>> 0;
+  }
+  return hash.toString(16).padStart(64, "0").slice(0, 64);
+}
 import { useLLMOptions } from "@/hooks/useLLMOptions";
 import Tooltip from "@/shared/ui/Tooltip";
 
@@ -341,7 +361,7 @@ export default function CoWriterWorkspace({ docId, onBack }: CoWriterWorkspacePr
     if (!hasLoadedDraft || !docId) return;
     draftRevisionRef.current += 1;
     saveDraft(window.localStorage, docId, markdown, draftRevisionRef.current);
-  }, [docId, hasLoadedDraft, isUnmountedRef, markdown]);
+  }, [docId, hasLoadedDraft, markdown]);
 
   // Debounced autosave to the server.
   useEffect(() => {
@@ -383,7 +403,7 @@ export default function CoWriterWorkspace({ docId, onBack }: CoWriterWorkspacePr
         autosaveTimerRef.current = null;
       }
     };
-  }, [docId, hasLoadedDraft, markdown]);
+  }, [docId, hasLoadedDraft, isUnmountedRef, markdown]);
 
   useEffect(() => {
     // Drop the cached editor line positions when the viewport changes width;
@@ -422,6 +442,120 @@ export default function CoWriterWorkspace({ docId, onBack }: CoWriterWorkspacePr
     setUndoStack((s) => [...s.slice(-50), prev]);
     setRedoStack([]);
   }, []);
+
+  const autoMarkScopeKey = docId ? `cowriter:automark:${docId}` : null;
+  const dismissStorageKey = docId
+    ? `dt:cowriter:automark:dismissed:${docId}`
+    : null;
+  const [pendingAutoMarkResult, setPendingAutoMarkResult] = useState<{
+    jobId: string;
+    markedText: string;
+  } | null>(null);
+
+  const persistDismissedAutoMark = useCallback(
+    (jobId: string) => {
+      if (dismissStorageKey) {
+        window.localStorage.setItem(dismissStorageKey, jobId);
+      }
+    },
+    [dismissStorageKey],
+  );
+
+  const tryApplyAutoMarkJob = useCallback(
+    async (job: AsyncJob) => {
+      const markedText = String(
+        (job.result as { marked_text?: string } | null)?.marked_text || "",
+      );
+      const sourceHash = String(
+        (job.progress_meta as { source_hash?: string } | null)?.source_hash ||
+          "",
+      );
+      if (!markedText || markdownRef.current === markedText) return;
+      const currentHash = await sha256Hex(markdownRef.current);
+      if (sourceHash && sourceHash === currentHash) {
+        pushUndo(markdownRef.current);
+        setMarkdown(markedText);
+        setStatus(t("Applied auto-mark annotations."));
+        persistDismissedAutoMark(job.job_id);
+        setPendingAutoMarkResult(null);
+      } else {
+        setPendingAutoMarkResult({ jobId: job.job_id, markedText });
+      }
+    },
+    [persistDismissedAutoMark, pushUndo, t],
+  );
+
+  const tryApplyAutoMarkJobRef = useRef(tryApplyAutoMarkJob);
+  tryApplyAutoMarkJobRef.current = tryApplyAutoMarkJob;
+  const recoveredAutoMarkScopeRef = useRef<string | null>(null);
+
+  const {
+    job: autoMarkJob,
+    isRunning: autoMarkRunning,
+    isCancelling: autoMarkCancelling,
+    elapsedSec: autoMarkElapsedSec,
+    attachJob: attachAutoMarkJob,
+    cancel: cancelAutoMarkJob,
+  } = useAsyncJob(null, {
+    onSucceeded: (job) => {
+      void tryApplyAutoMarkJob(job);
+    },
+    onFailed: (job) => {
+      setError(job.error || t("Failed to auto-mark document."));
+    },
+    onCancelled: () => {
+      setStatus(t("Auto-mark was cancelled."));
+    },
+  });
+
+  useEffect(() => {
+    if (!autoMarkScopeKey || !hasLoadedDraft) return;
+    if (recoveredAutoMarkScopeRef.current === autoMarkScopeKey) return;
+    recoveredAutoMarkScopeRef.current = autoMarkScopeKey;
+    let cancelled = false;
+    void (async () => {
+      try {
+        const jobs = await listAsyncJobs({
+          scopeKey: autoMarkScopeKey,
+          limit: 1,
+        });
+        if (cancelled || jobs.length === 0) return;
+        const latest = jobs[0];
+        if (latest.status === "running") {
+          attachAutoMarkJob(latest);
+          return;
+        }
+        if (latest.status !== "succeeded") return;
+        if (
+          dismissStorageKey &&
+          window.localStorage.getItem(dismissStorageKey) === latest.job_id
+        ) {
+          return;
+        }
+        await tryApplyAutoMarkJobRef.current(latest);
+      } catch {
+        // Best-effort recovery on load.
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [attachAutoMarkJob, autoMarkScopeKey, dismissStorageKey, hasLoadedDraft]);
+
+  const applyPendingAutoMarkResult = useCallback(() => {
+    if (!pendingAutoMarkResult) return;
+    pushUndo(markdownRef.current);
+    setMarkdown(pendingAutoMarkResult.markedText);
+    setStatus(t("Applied auto-mark annotations."));
+    persistDismissedAutoMark(pendingAutoMarkResult.jobId);
+    setPendingAutoMarkResult(null);
+  }, [pendingAutoMarkResult, persistDismissedAutoMark, pushUndo, t]);
+
+  const dismissPendingAutoMarkResult = useCallback(() => {
+    if (!pendingAutoMarkResult) return;
+    persistDismissedAutoMark(pendingAutoMarkResult.jobId);
+    setPendingAutoMarkResult(null);
+  }, [pendingAutoMarkResult, persistDismissedAutoMark]);
 
   const commitPendingTypingUndo = useCallback(() => {
     if (undoTimerRef.current) {
@@ -1163,6 +1297,7 @@ export default function CoWriterWorkspace({ docId, onBack }: CoWriterWorkspacePr
     setIsAutoMarking(true);
     setError("");
     setStatus("");
+    setPendingAutoMarkResult(null);
     try {
       const response = await apiFetch(
         apiUrl("/api/documents/actions/automark"),
@@ -1172,20 +1307,18 @@ export default function CoWriterWorkspace({ docId, onBack }: CoWriterWorkspacePr
           body: JSON.stringify({
             text: snapshot,
             llm_selection: llmSelection,
+            doc_id: docId || undefined,
           }),
         },
       );
       const data = await response.json();
-      if (!response.ok)
+      if (!response.ok) {
         throw new Error(data?.detail || t("Failed to auto-mark document."));
-      if (markdownRef.current !== snapshot) {
-        throw new Error(
-          t("The draft changed while AI edit was running. Please try again."),
-        );
       }
-      pushUndo(snapshot);
-      setMarkdown(data.marked_text || "");
-      setStatus(t("Applied auto-mark annotations."));
+      if (data.job) {
+        attachAutoMarkJob(data.job);
+        setStatus(t("Running AI Auto-Mark…"));
+      }
     } catch (err) {
       setError(
         err instanceof Error ? err.message : t("Failed to auto-mark document."),
@@ -1934,6 +2067,40 @@ export default function CoWriterWorkspace({ docId, onBack }: CoWriterWorkspacePr
                 </button>
               </Tooltip>
             </div>
+            {autoMarkRunning ? (
+              <div className="shrink-0 px-4 pb-2">
+                <AsyncJobView
+                  compact
+                  title={t("Running AI Auto-Mark…")}
+                  stage={autoMarkJob?.stage || undefined}
+                  startedAt={autoMarkJob?.created_at}
+                  elapsedSec={autoMarkElapsedSec}
+                  onCancel={() => void cancelAutoMarkJob()}
+                  cancelling={autoMarkCancelling}
+                />
+              </div>
+            ) : null}
+            {pendingAutoMarkResult ? (
+              <div className="mx-4 mb-2 flex flex-wrap items-center justify-between gap-2 rounded-lg border border-[var(--border)] bg-[var(--muted)]/40 px-3 py-2 text-[12px]">
+                <span>{t("Auto-mark finished — apply the result or dismiss it.")}</span>
+                <div className="flex gap-2">
+                  <button
+                    type="button"
+                    onClick={applyPendingAutoMarkResult}
+                    className="rounded-md bg-[var(--primary)] px-2.5 py-1 text-[11px] font-medium text-[var(--primary-foreground)]"
+                  >
+                    {t("Apply Auto-Mark Result")}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={dismissPendingAutoMarkResult}
+                    className="rounded-md bg-[var(--background)] px-2.5 py-1 text-[11px] font-medium text-[var(--foreground)]"
+                  >
+                    {t("Dismiss")}
+                  </button>
+                </div>
+              </div>
+            ) : null}
             <textarea
               ref={textareaRef}
               value={markdown}
@@ -2420,10 +2587,10 @@ export default function CoWriterWorkspace({ docId, onBack }: CoWriterWorkspacePr
             <div className="flex justify-end gap-2 px-5 pb-4 pt-2">
               <button
                 onClick={applyAutoMark}
-                disabled={isEditing || isAutoMarking}
+                disabled={isEditing || isAutoMarking || autoMarkRunning}
                 className="inline-flex items-center gap-1.5 rounded-lg bg-[rgb(var(--dt-ink,55_53_47)/0.05)] px-3 py-1.5 text-[12.5px] font-medium text-[var(--foreground)] transition-colors hover:bg-[rgb(var(--dt-ink,55_53_47)/0.085)] disabled:opacity-50"
               >
-                {isAutoMarking ? (
+                {isAutoMarking || autoMarkRunning ? (
                   <Loader2 size={13} className="animate-spin" />
                 ) : (
                   <Highlighter size={13} />

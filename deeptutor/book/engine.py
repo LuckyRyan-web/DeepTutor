@@ -46,6 +46,7 @@ from dataclasses import dataclass, field
 from functools import partial
 import logging
 import time
+import uuid
 from typing import Any
 
 from deeptutor.runtime.stream_bus import StreamBus
@@ -292,6 +293,15 @@ class _BookRuntime:
     consecutive_page_failures: int = 0
 
 
+@dataclass
+class _BlockOpEntry:
+    task: asyncio.Task[Any]
+    op_type: str
+    block_id: str | None = None
+    previous_block: dict[str, Any] | None = None
+    group_id: str | None = None
+
+
 # ─────────────────────────────────────────────────────────────────────────────
 # Engine
 # ─────────────────────────────────────────────────────────────────────────────
@@ -331,6 +341,7 @@ class BookEngine:
         )
         self._runtimes: dict[str, _BookRuntime] = {}
         self._generation_tasks: dict[str, asyncio.Task[Any]] = {}
+        self._block_tasks: dict[tuple[str, str, str], _BlockOpEntry] = {}
         self._global_lock = asyncio.Lock()
 
     def _save_book_if_active(self, book: Book, expected_status: BookStatus) -> None:
@@ -459,6 +470,13 @@ class BookEngine:
         generation = self._generation_tasks.pop(book_id, None)
         if generation is not None and not generation.done():
             generation.cancel()
+        stale_block_ops = [
+            key for key in list(self._block_tasks) if key[0] == book_id
+        ]
+        for key in stale_block_ops:
+            entry = self._block_tasks.pop(key, None)
+            if entry is not None and not entry.task.done():
+                entry.task.cancel()
         runtime = self._runtimes.pop(book_id, None)
         if runtime is not None:
             if runtime.worker and not runtime.worker.done():
@@ -2488,6 +2506,606 @@ class BookEngine:
             params={"num_questions": 2, "difficulty": "easy", "topic": clean_topic},
             stream=stream,
         )
+
+    # ── Phase 2B: async page-scoped block operations ─────────────────────
+
+    async def _emit_page_event(
+        self,
+        book_id: str,
+        page_id: str,
+        kind: str,
+        *,
+        block_id: str | None = None,
+        error: str = "",
+        extra: dict[str, Any] | None = None,
+    ) -> None:
+        payload: dict[str, Any] = {"page_id": page_id}
+        if block_id:
+            payload["block_id"] = block_id
+        if error:
+            payload["error"] = error
+        if extra:
+            payload.update(extra)
+        await BookStream(get_book_bus(book_id)).book_event(
+            kind, payload, stage=STAGE_COMPILATION
+        )
+
+    def _block_task_live(self, key: tuple[str, str, str]) -> bool:
+        entry = self._block_tasks.get(key)
+        return entry is not None and not entry.task.done()
+
+    def _task_owns_generating_block(
+        self, book_id: str, page_id: str, block: Block
+    ) -> bool:
+        group_id = str(block.metadata.get("supplement_group_id") or "")
+        for key, entry in self._block_tasks.items():
+            if key[0] != book_id or key[1] != page_id or entry.task.done():
+                continue
+            if entry.block_id == block.id:
+                return True
+            if group_id and entry.group_id == group_id:
+                return True
+        return False
+
+    @staticmethod
+    def _apply_block_snapshot(block: Block, snapshot: dict[str, Any]) -> None:
+        block.type = BlockType(snapshot["type"])
+        block.status = BlockStatus(snapshot.get("status") or BlockStatus.READY.value)
+        block.payload = dict(snapshot.get("payload") or {})
+        block.params = dict(snapshot.get("params") or {})
+        block.error = str(snapshot.get("error") or "")
+        meta = dict(snapshot.get("metadata") or {})
+        meta.pop("previous_block_snapshot", None)
+        block.metadata = meta
+
+    def reconcile_stale_page(self, book_id: str, page_id: str) -> Page | None:
+        """Mark orphaned GENERATING blocks/pages when no in-process task owns them."""
+        page = self.storage.load_page(book_id, page_id)
+        if page is None:
+            return None
+        if self.is_worker_live(book_id):
+            return page
+        mutated = False
+        for block in page.blocks:
+            if block.status != BlockStatus.GENERATING:
+                continue
+            if self._task_owns_generating_block(book_id, page_id, block):
+                continue
+            snap = (block.metadata or {}).get("previous_block_snapshot")
+            if isinstance(snap, dict):
+                self._apply_block_snapshot(block, snap)
+            else:
+                block.status = BlockStatus.ERROR
+                block.error = "Interrupted by server restart"
+            mutated = True
+        if page.parent_page_id and page.status == PageStatus.GENERATING:
+            key = (book_id, page_id, "deep_dive")
+            if not self._block_task_live(key):
+                page.status = PageStatus.ERROR
+                page.error = page.error or "Interrupted by server restart"
+                mutated = True
+        if mutated:
+            self.storage.save_page(page)
+        return page
+
+    async def _generate_block_if_still_generating(
+        self,
+        *,
+        book_id: str,
+        page_id: str,
+        block_id: str,
+    ) -> Block | None:
+        book = self.storage.load_book(book_id)
+        spine = self.storage.load_spine(book_id)
+        page = self.storage.load_page(book_id, page_id)
+        if book is None or spine is None or page is None:
+            return None
+        chapter = spine.chapter_by_id(page.chapter_id)
+        block = page.block_by_id(block_id)
+        if chapter is None or block is None:
+            return None
+        if block.status != BlockStatus.GENERATING:
+            return block
+
+        from .blocks.base import BlockContext, get_block_registry
+
+        generator = get_block_registry().get(block.type)
+        if generator is None:
+            block.status = BlockStatus.ERROR
+            block.error = f"No generator for {block.type.value}"
+            self.storage.save_page(page)
+            await self._emit_page_event(
+                book_id, page_id, "block_error", block_id=block_id, error=block.error
+            )
+            return block
+
+        prev_block: Block | None = None
+        for candidate in page.blocks:
+            if candidate.id == block.id:
+                break
+            prev_block = candidate
+        ctx = BlockContext(
+            book_id=book_id,
+            chapter=chapter,
+            page=page,
+            block=block,
+            language=book.language,
+            knowledge_bases=book.knowledge_bases,
+        )
+        bstream = BookStream(get_book_bus(book_id))
+        try:
+            async with bstream.stage(STAGE_COMPILATION):
+                await generator.generate(ctx)
+            fresh_page = self.storage.load_page(book_id, page_id)
+            if fresh_page is None:
+                return None
+            fresh_block = fresh_page.block_by_id(block_id)
+            if fresh_block is None or fresh_block.status != BlockStatus.GENERATING:
+                return fresh_block
+            fresh_block.status = ctx.block.status
+            fresh_block.payload = ctx.block.payload
+            fresh_block.source_anchors = ctx.block.source_anchors
+            fresh_block.error = ctx.block.error
+            merged_meta = {
+                **(fresh_block.metadata or {}),
+                **(ctx.block.metadata or {}),
+            }
+            merged_meta.pop("edited_by_user", None)
+            merged_meta.pop("previous_block_snapshot", None)
+            fresh_block.metadata = merged_meta
+            if fresh_block.status == BlockStatus.READY:
+                await self.compiler.attach_bridge_text(
+                    fresh_block,
+                    chapter=chapter,
+                    previous_block=prev_block,
+                    language=book.language,
+                )
+            self.storage.save_page(fresh_page)
+            self.compiler._finalize_page_status(fresh_page)
+            self.storage.save_page(fresh_page)
+            await self._maybe_finalize_book(book_id)
+            kind = "block_ready" if fresh_block.status == BlockStatus.READY else "block_error"
+            await self._emit_page_event(
+                book_id,
+                page_id,
+                kind,
+                block_id=block_id,
+                error=fresh_block.error or "",
+            )
+            return fresh_block
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            page = self.storage.load_page(book_id, page_id)
+            if page is not None:
+                block = page.block_by_id(block_id)
+                if block is not None and block.status == BlockStatus.GENERATING:
+                    block.status = BlockStatus.ERROR
+                    block.error = str(exc)
+                    self.storage.save_page(page)
+                    await self._emit_page_event(
+                        book_id, page_id, "block_error", block_id=block_id, error=block.error
+                    )
+        return block
+
+    def _spawn_block_task(
+        self,
+        key: tuple[str, str, str],
+        entry: _BlockOpEntry,
+    ) -> None:
+        def _release(done: asyncio.Task[Any]) -> None:
+            if self._block_tasks.get(key) is entry and done is entry.task:
+                self._block_tasks.pop(key, None)
+
+        entry.task.add_done_callback(_release)
+        self._block_tasks[key] = entry
+
+    def start_regenerate_block(
+        self,
+        *,
+        book_id: str,
+        page_id: str,
+        block_id: str,
+        params_override: dict[str, Any] | None = None,
+    ) -> Block | None:
+        book = self.storage.load_book(book_id)
+        spine = self.storage.load_spine(book_id)
+        page = self.storage.load_page(book_id, page_id)
+        if book is None or spine is None or page is None:
+            return None
+        self._require_generation_allowed(book_id, book)
+        block = page.block_by_id(block_id)
+        if block is None:
+            return None
+        key = (book_id, page_id, f"block:{block_id}")
+        live = self._block_tasks.get(key)
+        if live is not None and not live.task.done():
+            return block
+        if params_override:
+            block.params = {**block.params, **params_override}
+        previous = (
+            block.model_dump(mode="json") if block.status == BlockStatus.READY else None
+        )
+        block.status = BlockStatus.GENERATING
+        block.error = ""
+        self.storage.save_page(page)
+
+        async def _run() -> None:
+            try:
+                await self._generate_block_if_still_generating(
+                    book_id=book_id, page_id=page_id, block_id=block_id
+                )
+            except asyncio.CancelledError:
+                pass
+
+        task = asyncio.create_task(_run())
+        self._spawn_block_task(
+            key,
+            _BlockOpEntry(
+                task=task,
+                op_type="regenerate_block",
+                block_id=block_id,
+                previous_block=previous,
+            ),
+        )
+        return block
+
+    def start_change_block_type(
+        self,
+        *,
+        book_id: str,
+        page_id: str,
+        block_id: str,
+        new_type: BlockType,
+        params_override: dict[str, Any] | None = None,
+    ) -> Block | None:
+        self._require_generation_allowed(book_id)
+        spine = self.storage.load_spine(book_id)
+        page = self.storage.load_page(book_id, page_id)
+        if spine is None or page is None:
+            return None
+        block = page.block_by_id(block_id)
+        if block is None:
+            return None
+        key = (book_id, page_id, f"block:{block_id}")
+        live = self._block_tasks.get(key)
+        if live is not None and not live.task.done():
+            return block
+        previous = block.model_dump(mode="json")
+        block.metadata = {
+            **(block.metadata or {}),
+            "previous_block_snapshot": previous,
+        }
+        block.type = new_type
+        block.status = BlockStatus.GENERATING
+        block.payload = {}
+        block.error = ""
+        if params_override:
+            block.params = {**block.params, **params_override}
+        self.storage.save_page(page)
+
+        async def _run() -> None:
+            try:
+                await self._generate_block_if_still_generating(
+                    book_id=book_id, page_id=page_id, block_id=block_id
+                )
+            except asyncio.CancelledError:
+                pass
+
+        task = asyncio.create_task(_run())
+        self._spawn_block_task(
+            key,
+            _BlockOpEntry(
+                task=task,
+                op_type="change_block_type",
+                block_id=block_id,
+                previous_block=previous,
+            ),
+        )
+        return block
+
+    def start_deep_dive_subpage(
+        self,
+        *,
+        book_id: str,
+        parent_page_id: str,
+        topic: str,
+        block_id: str | None = None,
+        content_type: ContentType = ContentType.CONCEPT,
+    ) -> Page | None:
+        book = self.storage.load_book(book_id)
+        spine = self.storage.load_spine(book_id)
+        parent = self.storage.load_page(book_id, parent_page_id)
+        if book is None or spine is None or parent is None:
+            return None
+        self._require_generation_allowed(book_id, book)
+        chapter = Chapter(
+            title=f"{topic} (deep dive)",
+            learning_objectives=[f"Go deeper into {topic}"],
+            content_type=content_type,
+            summary=f"Sub-chapter spawned from {parent.title}.",
+            order=len(spine.chapters),
+        )
+        chapter.__pydantic_extra__ = chapter.__pydantic_extra__ or {}
+        chapter.__pydantic_extra__["deep_dive"] = True
+        spine.chapters.append(chapter)
+        self.storage.save_spine(spine)
+        sub = Page(
+            book_id=book_id,
+            chapter_id=chapter.id,
+            title=topic,
+            learning_objectives=list(chapter.learning_objectives),
+            content_type=content_type,
+            status=PageStatus.GENERATING,
+            order=len(self.storage.list_pages(book_id)),
+            parent_page_id=parent.id,
+        )
+        self.storage.save_page(sub)
+        chapter.page_ids = [sub.id]
+        self.storage.save_spine(spine)
+        book.page_count = len(self.storage.list_pages(book_id))
+        book.updated_at = time.time()
+        self.storage.save_book(book)
+        parent.links.append(PageLink(target_page_id=sub.id, relation="deepens", label=topic))
+        if block_id:
+            block = parent.block_by_id(block_id)
+            if block is not None:
+                pages_by_topic = dict(block.metadata.get("deep_dive_pages") or {})
+                pages_by_topic[topic] = sub.id
+                block.metadata = {
+                    **block.metadata,
+                    "deep_dive_pages": pages_by_topic,
+                    "deep_dive_page_id": block.metadata.get("deep_dive_page_id") or sub.id,
+                }
+        self.storage.save_page(parent)
+        key = (book_id, sub.id, "deep_dive")
+
+        async def _run() -> None:
+            try:
+                compiled = await self.compile_page(book_id=book_id, page_id=sub.id)
+                await self._emit_page_event(
+                    book_id,
+                    sub.id,
+                    "page_compiled",
+                    extra={"status": compiled.status.value},
+                )
+            except asyncio.CancelledError:
+                stale = self.storage.load_page(book_id, sub.id)
+                if stale is not None and stale.status == PageStatus.GENERATING:
+                    stale.status = PageStatus.ERROR
+                    stale.error = "Cancelled by user"
+                    self.storage.save_page(stale)
+                    await self._emit_page_event(
+                        book_id, sub.id, "page_compiled", extra={"status": "error"}
+                    )
+            except Exception as exc:
+                stale = self.storage.load_page(book_id, sub.id)
+                if stale is not None:
+                    stale.status = PageStatus.ERROR
+                    stale.error = str(exc)
+                    self.storage.save_page(stale)
+                    await self._emit_page_event(
+                        book_id,
+                        sub.id,
+                        "page_compiled",
+                        error=str(exc),
+                        extra={"status": "error"},
+                    )
+
+        task = asyncio.create_task(_run())
+        self._spawn_block_task(
+            key, _BlockOpEntry(task=task, op_type="deep_dive", block_id=block_id)
+        )
+        return sub
+
+    def start_supplement_for_weakness(
+        self,
+        *,
+        book_id: str,
+        page_id: str,
+        topic: str,
+    ) -> tuple[Block | None, bool]:
+        self._require_generation_allowed(book_id)
+        page = self.storage.load_page(book_id, page_id)
+        if page is None:
+            return None, False
+        clean_topic = (topic or "").strip()
+        marker = next(
+            (
+                block
+                for block in page.blocks
+                if block.params.get("role") == "remediation"
+                and str(block.params.get("topic") or "").strip() == clean_topic
+            ),
+            None,
+        )
+        if marker is not None:
+            group_blocks = [
+                b
+                for b in page.blocks
+                if str(b.metadata.get("supplement_topic") or "").strip() == clean_topic
+                or (
+                    b.params.get("topic") == clean_topic
+                    and b.metadata.get("supplement_group_id")
+                )
+            ]
+            if group_blocks and all(b.status == BlockStatus.READY for b in group_blocks):
+                return marker, False
+            for key, entry in self._block_tasks.items():
+                if (
+                    key[0] == book_id
+                    and key[1] == page_id
+                    and entry.op_type == "supplement"
+                    and not entry.task.done()
+                ):
+                    if entry.group_id and any(
+                        b.metadata.get("supplement_group_id") == entry.group_id
+                        and b.params.get("topic") == clean_topic
+                        for b in page.blocks
+                    ):
+                        return marker or group_blocks[0], True
+
+        book = self.storage.load_book(book_id)
+        spine = self.storage.load_spine(book_id)
+        if book is None or spine is None:
+            return None, False
+        chapter = spine.chapter_by_id(page.chapter_id)
+        if chapter is None:
+            return None, False
+        group_id = f"supp_{uuid.uuid4().hex[:12]}"
+        specs = [
+            (BlockType.CALLOUT, {"variant": "common_pitfall", "topic": clean_topic}),
+            (BlockType.TEXT, {"role": "remediation", "topic": clean_topic}),
+            (BlockType.QUIZ, {"num_questions": 2, "difficulty": "easy", "topic": clean_topic}),
+        ]
+        created_ids: list[str] = []
+        marker_block: Block | None = None
+        for block_type, params in specs:
+            merged = {
+                "chapter_title": chapter.title,
+                "chapter_summary": chapter.summary,
+                "objectives": chapter.learning_objectives,
+                **params,
+            }
+            block = Block(
+                type=block_type,
+                status=BlockStatus.GENERATING,
+                params=merged,
+                metadata={
+                    "supplement_group_id": group_id,
+                    "supplement_topic": clean_topic,
+                },
+            )
+            page.blocks.append(block)
+            created_ids.append(block.id)
+            if block_type == BlockType.TEXT and params.get("role") == "remediation":
+                marker_block = block
+        self.storage.save_page(page)
+        key = (book_id, page_id, f"supplement:{group_id}")
+
+        async def _run() -> None:
+            try:
+                for bid in created_ids:
+                    await self._generate_block_if_still_generating(
+                        book_id=book_id, page_id=page_id, block_id=bid
+                    )
+                    page_now = self.storage.load_page(book_id, page_id)
+                    if page_now is not None:
+                        self.compiler._finalize_page_status(page_now)
+                        self.storage.save_page(page_now)
+            except asyncio.CancelledError:
+                pass
+
+        task = asyncio.create_task(_run())
+        self._spawn_block_task(
+            key,
+            _BlockOpEntry(
+                task=task,
+                op_type="supplement",
+                group_id=group_id,
+            ),
+        )
+        return marker_block or page.block_by_id(created_ids[-1]), True
+
+    async def cancel_page_op(
+        self,
+        book_id: str,
+        page_id: str,
+        *,
+        block_id: str | None = None,
+        op_type: str | None = None,
+    ) -> Page | None:
+        page_pre = self.storage.load_page(book_id, page_id)
+        supplement_group: str | None = None
+        if block_id and page_pre is not None:
+            target = page_pre.block_by_id(block_id)
+            if target is not None:
+                raw = target.metadata.get("supplement_group_id")
+                if raw:
+                    supplement_group = str(raw)
+        keys = [
+            key
+            for key, entry in list(self._block_tasks.items())
+            if key[0] == book_id
+            and key[1] == page_id
+            and (
+                block_id is None
+                or entry.block_id == block_id
+                or (
+                    supplement_group
+                    and entry.group_id
+                    and entry.group_id == supplement_group
+                )
+            )
+            and (op_type is None or entry.op_type == op_type)
+        ]
+        popped_entries: list[_BlockOpEntry] = []
+        for key in keys:
+            entry = self._block_tasks.pop(key, None)
+            if entry is None:
+                continue
+            popped_entries.append(entry)
+            if not entry.task.done():
+                entry.task.cancel()
+        for entry in popped_entries:
+            with contextlib.suppress(asyncio.CancelledError, Exception):
+                await entry.task
+
+        page = page_pre or self.storage.load_page(book_id, page_id)
+        if page is None:
+            return None
+        cancelled_groups = {
+            entry.group_id for entry in popped_entries if entry.op_type == "supplement" and entry.group_id
+        }
+        mutated = False
+        for block in list(page.blocks):
+            if block.status != BlockStatus.GENERATING:
+                continue
+            snap = (block.metadata or {}).get("previous_block_snapshot")
+            entry_snap = None
+            for entry in popped_entries:
+                if entry.block_id == block.id and entry.previous_block:
+                    entry_snap = entry.previous_block
+                    break
+            restore = entry_snap or (snap if isinstance(snap, dict) else None)
+            if restore:
+                self._apply_block_snapshot(block, restore)
+                mutated = True
+            elif block.metadata.get("supplement_group_id"):
+                continue
+            else:
+                block.status = BlockStatus.ERROR
+                block.error = "Cancelled by user"
+                mutated = True
+        group_ids = cancelled_groups | {
+            b.metadata.get("supplement_group_id")
+            for b in page.blocks
+            if b.metadata.get("supplement_group_id")
+        }
+        for gid in group_ids:
+            if not gid:
+                continue
+            group = [
+                b for b in page.blocks if b.metadata.get("supplement_group_id") == gid
+            ]
+            if group and all(b.status == BlockStatus.GENERATING for b in group):
+                page.blocks = [
+                    b for b in page.blocks if b.metadata.get("supplement_group_id") != gid
+                ]
+                mutated = True
+        if page.parent_page_id and page.status == PageStatus.GENERATING:
+            page.status = PageStatus.ERROR
+            page.error = "Cancelled by user"
+            mutated = True
+        if mutated:
+            self.storage.save_page(page)
+            await self._emit_page_event(book_id, page_id, "page_compiled", extra={"status": page.status.value})
+        for block in page.blocks:
+            if block.status == BlockStatus.ERROR:
+                await self._emit_page_event(
+                    book_id, page_id, "block_error", block_id=block.id, error=block.error
+                )
+        return page
 
 
 # ─────────────────────────────────────────────────────────────────────────────
