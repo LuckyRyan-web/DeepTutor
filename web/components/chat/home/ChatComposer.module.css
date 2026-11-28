@@ -1,5 +1,16 @@
 .surface {
   container: chat-composer / inline-size;
+  transition:
+    border-color 200ms cubic-bezier(0.16, 1, 0.3, 1),
+    box-shadow 240ms cubic-bezier(0.16, 1, 0.3, 1),
+    background-color 180ms ease;
+}
+
+.surface:focus-within {
+  border-color: color-mix(in srgb, var(--primary) 42%, var(--border));
+  box-shadow:
+    0 0 0 3px color-mix(in srgb, var(--primary) 10%, transparent),
+    0 12px 32px -12px rgba(0, 0, 0, 0.14);
 }
 
 /* The actions drop below the context only when the two don't fit side by

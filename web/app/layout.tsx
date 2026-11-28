@@ -1,5 +1,5 @@
 import type { Metadata, Viewport } from "next";
-import { Geist, Lora } from "next/font/google";
+import { Geist, Noto_Serif_SC, Source_Serif_4 } from "next/font/google";
 import "./globals.css";
 import "@/features/ui-layout/classic/classic.css";
 import "@/features/ui-layout/modern/modern.css";
@@ -19,10 +19,21 @@ const fontSans = Geist({
   variable: "--font-sans",
 });
 
-const fontSerif = Lora({
+// Source Serif 4 + Noto Serif SC deliver a warm, editorial book-like reading
+// experience closely matching Claude's long-form serif prose on both Latin and
+// Simplified Chinese scripts without thin/blurry Songti SC strokes.
+const fontSerif = Source_Serif_4({
   subsets: ["latin"],
+  weight: ["400", "500", "600", "700"],
   display: "swap",
   variable: "--font-serif",
+});
+
+const fontSerifSC = Noto_Serif_SC({
+  weight: ["400", "500", "600", "700"],
+  preload: false,
+  display: "swap",
+  variable: "--font-serif-sc",
 });
 
 export const viewport: Viewport = { interactiveWidget: "resizes-content" };
@@ -49,7 +60,7 @@ export default function RootLayout({
       lang="en"
       suppressHydrationWarning
       data-scroll-behavior="smooth"
-      className={`${fontSans.variable} ${fontSerif.variable}`}
+      className={`${fontSans.variable} ${fontSerif.variable} ${fontSerifSC.variable}`}
     >
       <head>
         <ThemeScript />

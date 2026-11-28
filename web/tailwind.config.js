@@ -44,10 +44,11 @@ module.exports = {
         ],
         serif: [
           'var(--font-serif)',
-          'Songti SC',
-          'STSong',
+          'var(--font-serif-sc)',
           'Noto Serif SC',
           'Source Han Serif SC',
+          'Songti SC',
+          'STSong',
           'SimSun',
           'Georgia',
           'serif',

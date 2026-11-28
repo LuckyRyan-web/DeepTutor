@@ -66,33 +66,35 @@ export default function ModelThinkingCard({
     <details
       ref={detailsRef}
       onToggle={handleToggle}
-      className="group/think my-3 overflow-hidden rounded-xl border border-[var(--border)]/60 bg-[var(--card)]/40 transition-colors hover:border-[var(--border)]"
+      className="group/think my-3 overflow-hidden rounded-xl border border-[var(--border)]/65 bg-[var(--card)]/55 transition-[border-color,background-color,box-shadow] duration-200 ease-[cubic-bezier(0.16,1,0.3,1)] hover:border-[var(--border)]"
     >
-      <summary className="flex cursor-pointer list-none items-center gap-2 px-3 py-2 text-[12px] font-medium text-[var(--muted-foreground)] transition-colors hover:text-[var(--foreground)] [&::-webkit-details-marker]:hidden">
+      <summary className="flex cursor-pointer list-none items-center gap-2 px-3.5 py-2.5 text-[12.5px] font-medium text-[var(--muted-foreground)] transition-colors duration-150 hover:text-[var(--foreground)] [&::-webkit-details-marker]:hidden">
         <ChevronDown
-          size={12}
+          size={13}
           strokeWidth={1.8}
-          className="shrink-0 opacity-70 transition-transform group-open/think:rotate-180"
+          className="shrink-0 opacity-70 transition-transform duration-200 ease-[cubic-bezier(0.16,1,0.3,1)] group-open/think:rotate-180"
         />
         <BrainCircuit
-          size={12}
+          size={13}
           strokeWidth={1.6}
           className="shrink-0 opacity-80"
         />
-        <span className="tracking-wide">{t("Model thinking")}</span>
+        <span className={`tracking-wide ${!closed ? "dt-breathing-text" : ""}`}>
+          {t("Model thinking")}
+        </span>
         {!closed && (
           <Loader2
             size={11}
             strokeWidth={1.8}
-            className="ml-1 animate-spin text-[var(--muted-foreground)]/70"
+            className="ml-1 animate-spin text-[var(--primary)]/75"
           />
         )}
       </summary>
-      <div className="border-t border-[var(--border)]/40 bg-[var(--background)]/40 px-3 py-2">
+      <div className="dt-detail-in border-t border-[var(--border)]/45 bg-[var(--background)]/45 px-3.5 py-2.5">
         {hasBody ? (
           <MarkdownRenderer content={content} variant="trace" />
         ) : (
-          <div className="text-[11px] italic text-[var(--muted-foreground)]/70">
+          <div className="text-[11.5px] italic text-[var(--muted-foreground)]/70">
             {placeholder}
           </div>
         )}
